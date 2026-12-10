@@ -37,4 +37,4 @@ packages/sdk/   TypeScript SDK (chit encoding, signing, HTTP 402 middleware)
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](LICENSE). Copyright 2026 JaDi03 (see [NOTICE](NOTICE)).
