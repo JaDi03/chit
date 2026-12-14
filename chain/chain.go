@@ -3,19 +3,25 @@
 package chain
 
 import (
+	"context"
 	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gnolang/gno/gno.land/pkg/gnoclient"
 	"github.com/gnolang/gno/gno.land/pkg/sdk/vm"
+	"github.com/gnolang/gno/tm2/pkg/amino"
 	rpcclient "github.com/gnolang/gno/tm2/pkg/bft/rpc/client"
+	ctypes "github.com/gnolang/gno/tm2/pkg/bft/rpc/core/types"
+	"github.com/gnolang/gno/tm2/pkg/bft/types"
+	"github.com/gnolang/gno/tm2/pkg/std"
 
 	"github.com/JaDi03/chit/receipt"
 )
@@ -24,13 +30,18 @@ import (
 var networksJSON []byte
 
 // Network is the per-network config: chain ID, RPC endpoint, realm path and
-// the gas a Settle transaction may use.
+// the gas each kind of transaction may use.
 type Network struct {
 	ChainID         string `json:"chainId"`
 	RPCURL          string `json:"rpcUrl"`
 	Realm           string `json:"realm"`
 	SettleGasWanted int64  `json:"settleGasWanted"`
 	SettleGasFee    string `json:"settleGasFee"`
+	OpenGasWanted   int64  `json:"openGasWanted"`
+	OpenGasFee      string `json:"openGasFee"`
+	// CloseGasWanted and CloseGasFee serve Close and Reclaim.
+	CloseGasWanted int64  `json:"closeGasWanted"`
+	CloseGasFee    string `json:"closeGasFee"`
 }
 
 // LookupNetwork returns the shipped config of a network: "dev" (a local
@@ -72,8 +83,13 @@ var (
 	// ErrBadChannel means the realm answered with data that breaks the
 	// channel rules; it is never trusted.
 	ErrBadChannel = errors.New("chain: realm returned an invalid channel")
-	// ErrGasNotSet means the network config has no gas for Settle.
-	ErrGasNotSet = errors.New("chain: settleGasWanted and settleGasFee are not set for this network")
+	// ErrGasNotSet means the network config has no gas for this kind of
+	// transaction.
+	ErrGasNotSet = errors.New("chain: gas wanted and gas fee are not set for this transaction on this network")
+	// ErrTxNotFound means the chain has no transaction with that hash (yet).
+	ErrTxNotFound = errors.New("chain: transaction not found")
+	// ErrTxFailed means the transaction was included and failed.
+	ErrTxFailed = errors.New("chain: transaction failed")
 )
 
 // Client talks to one network.
@@ -108,34 +124,141 @@ func (c *Client) GetChannel(id uint64) (Channel, error) {
 // transaction hash (base64, as gnokey prints it). On a timeout the caller
 // cannot tell whether it landed: read the channel's Settled before retrying.
 func (c *Client) Settle(id uint64, cumulative int64, sig []byte) (string, error) {
-	if c.net.SettleGasWanted <= 0 || c.net.SettleGasFee == "" {
-		return "", ErrGasNotSet
-	}
+	return c.receiptCall("Settle", c.net.SettleGasWanted, c.net.SettleGasFee, id, cumulative, sig)
+}
+
+// Close ends channel id and pays the receipt for cumulative in the same
+// transaction. The signer must be the channel owner or one of its sessions.
+func (c *Client) Close(id uint64, cumulative int64, sig []byte) (string, error) {
+	return c.receiptCall("Close", c.net.CloseGasWanted, c.net.CloseGasFee, id, cumulative, sig)
+}
+
+// Reclaim pays the receipt for cumulative and returns the rest of channel id
+// to its owner, once the channel is past its deadline.
+func (c *Client) Reclaim(id uint64, cumulative int64, sig []byte) (string, error) {
+	return c.receiptCall("Reclaim", c.net.CloseGasWanted, c.net.CloseGasFee, id, cumulative, sig)
+}
+
+func (c *Client) receiptCall(fn string, gasWanted int64, gasFee string, id uint64, cumulative int64, sig []byte) (string, error) {
 	if len(sig) != receipt.SignatureSize {
 		return "", receipt.ErrBadSignature
 	}
-	info, err := c.gc.Signer.Info()
-	if err != nil {
-		return "", err
-	}
-	msg := vm.MsgCall{
-		Caller:  info.GetAddress(),
+	hash, _, err := c.call(gasWanted, gasFee, vm.MsgCall{
 		PkgPath: c.net.Realm,
-		Func:    "Settle",
+		Func:    fn,
 		Args: []string{
 			strconv.FormatUint(id, 10),
 			strconv.FormatInt(cumulative, 10),
 			base64.StdEncoding.EncodeToString(sig),
 		},
+	}, nil)
+	return hash, err
+}
+
+// OpenChannel opens a channel funded with deposit ugnot for the receipt key
+// pubKey, paying splits, until expiresAt, and returns its ID. onSigned gets
+// the transaction hash before it is sent, so a caller can find the channel
+// with OpenedChannel if the answer never comes.
+func (c *Client) OpenChannel(pubKey []byte, splits string, expiresAt, deposit int64, onSigned func(txHash string) error) (uint64, error) {
+	if err := receipt.ValidatePubKey(pubKey); err != nil {
+		return 0, err
 	}
-	res, err := c.gc.Call(gnoclient.BaseTxCfg{
-		GasFee:    c.net.SettleGasFee,
-		GasWanted: c.net.SettleGasWanted,
-	}, msg)
+	if deposit <= 0 {
+		return 0, errors.New("chain: deposit must be positive")
+	}
+	_, res, err := c.call(c.net.OpenGasWanted, c.net.OpenGasFee, vm.MsgCall{
+		Send:    std.Coins{{Denom: "ugnot", Amount: deposit}},
+		PkgPath: c.net.Realm,
+		Func:    "OpenChannel",
+		Args:    []string{base64.StdEncoding.EncodeToString(pubKey), splits, strconv.FormatInt(expiresAt, 10)},
+	}, onSigned)
 	if err != nil {
-		return "", err
+		return 0, err
 	}
-	return base64.StdEncoding.EncodeToString(res.Hash), nil
+	return parseOpenResult(res.DeliverTx.Data)
+}
+
+// OpenedChannel returns the ID of the channel the OpenChannel transaction
+// txHash created. It returns ErrTxNotFound while the chain does not have
+// the transaction and ErrTxFailed if it failed.
+func (c *Client) OpenedChannel(txHash string) (uint64, error) {
+	hash, err := base64.StdEncoding.Strict().DecodeString(txHash)
+	if err != nil {
+		return 0, err
+	}
+	res, err := c.gc.RPCClient.Tx(context.Background(), hash)
+	if err != nil {
+		// the node's NoTxResultForHashError (tm2/pkg/bft/state) reaches the
+		// client only as text
+		if strings.Contains(err.Error(), "Could not find tx result for hash") {
+			return 0, ErrTxNotFound
+		}
+		return 0, err
+	}
+	if res.TxResult.IsErr() {
+		return 0, fmt.Errorf("%w: %s", ErrTxFailed, res.TxResult.Log)
+	}
+	return parseOpenResult(res.TxResult.Data)
+}
+
+// openResult is how the VM writes OpenChannel's uint64 result.
+var openResult = regexp.MustCompile(`^\((\d+) uint64\)\s*$`)
+
+func parseOpenResult(data []byte) (uint64, error) {
+	m := openResult.FindSubmatch(data)
+	if m == nil {
+		return 0, fmt.Errorf("chain: unexpected OpenChannel result %q", data)
+	}
+	id, err := strconv.ParseUint(string(m[1]), 10, 64)
+	if err != nil || id == 0 {
+		return 0, fmt.Errorf("chain: unexpected OpenChannel result %q", data)
+	}
+	return id, nil
+}
+
+// call signs msg with the client's signer, calls onSigned with the
+// transaction hash, then broadcasts it and waits for its block. A session
+// signer calls on behalf of its master account.
+func (c *Client) call(gasWanted int64, gasFee string, msg vm.MsgCall, onSigned func(string) error) (string, *ctypes.ResultBroadcastTxCommit, error) {
+	if gasWanted <= 0 || gasFee == "" {
+		return "", nil, ErrGasNotSet
+	}
+	if c.gc.Signer == nil {
+		return "", nil, errors.New("chain: this client has no signer")
+	}
+	caller := c.gc.Signer.GetMaster()
+	if caller.IsZero() {
+		info, err := c.gc.Signer.Info()
+		if err != nil {
+			return "", nil, err
+		}
+		caller = info.GetAddress()
+	}
+	msg.Caller = caller
+	tx, err := gnoclient.NewCallTx(gnoclient.BaseTxCfg{GasFee: gasFee, GasWanted: gasWanted}, msg)
+	if err != nil {
+		return "", nil, err
+	}
+	signed, err := c.gc.SignTx(*tx, 0, 0)
+	if err != nil {
+		return "", nil, err
+	}
+	bz, err := amino.Marshal(signed)
+	if err != nil {
+		return "", nil, err
+	}
+	hash := base64.StdEncoding.EncodeToString(types.Tx(bz).Hash())
+	if onSigned != nil {
+		if err := onSigned(hash); err != nil {
+			return "", nil, err
+		}
+	}
+	res, err := c.gc.BroadcastTxCommit(signed)
+	if err != nil && res != nil {
+		// the node answered: the transaction was refused or failed
+		return hash, res, fmt.Errorf("%w: %w", ErrTxFailed, err)
+	}
+	return hash, res, err
 }
 
 // qevalJSON is the shape of a vm/qeval_json answer: one typed value per

@@ -26,6 +26,8 @@ Status: under construction for the Gnome Tavern hackathon. Nothing here is deplo
     closes the channel; the realm does not enforce it.
 
   A session key of the owner can open, close and reclaim for them.
+- `agent`: the Go package an AI agent uses to pay those APIs, and `cmd/chit`, the owner's
+  command to list, close and reclaim the agent's channels (see "Pay for an API" below).
 - `provider`: the Go package an API adds to charge per call (see "Charge for an API" below).
   `receipt`, `x402` and `chain` hold the receipt check in Go, the HTTP payment headers and the
   realm client it uses. The wire format is in [docs/scheme-chit.md](docs/scheme-chit.md).
@@ -88,6 +90,81 @@ Keep `chit.db` private and backed up: the receipts in it are the money you are o
 `chain/networks.json`. Gas for `onyx-1` and `gnoland-1` is not measured yet, so set
 `SettleGasWanted` and `SettleGasFee` on the `chain.Network` before calling `SettleAll` there.
 
+## Pay for an API
+
+The agent pays from a session account of its owner. A session is a key of its own with a
+spending cap, an expiry, and a list of what it may call: here only the Chit realm. The coins
+leave the owner's wallet only when the agent opens a channel. The owner creates it once with
+`gnokey`, replacing `owner` with their key name:
+
+```sh
+gnokey add agent-session
+gnokey list    # copy the gpub1... public key of agent-session
+gnokey maketx session create -pubkey <gpub1...> -expires-at 30d \
+  -allow-paths vm/exec:gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1 \
+  -spend-limit 50000000ugnot -gas-fee 1000000ugnot -gas-wanted 3000000 \
+  -broadcast -chainid gnoland-1 -remote https://rpc.gno.land:443 owner
+```
+
+The cap covers channel deposits, the gas of each transaction and the storage each channel
+takes. Shortened from `agent/example_test.go`:
+
+```go
+signer, _ := agent.SessionSigner("", "agent-session", password, ownerAddress, net.ChainID)
+client, _ := chain.Dial(net, signer, 30*time.Second)
+store, _ := agent.OpenStore("agent.db")
+a, _ := agent.New(agent.Config{Network: net, MaxPrice: 1000, ChannelDeposit: 100_000},
+	store, client, "agent.db")
+
+resp, err := a.Pay(ctx, req)
+```
+
+`Pay` sends the request. On a `402` it takes the chit offer for its own network and realm,
+never one the API names elsewhere, and refuses a price above `MaxPrice`. If it has no channel
+with that API, it opens one with `ChannelDeposit` and a fresh receipt key, then sends the
+request again with a receipt for the running total. Each channel lasts 7 days unless you set
+`ChannelLife`, and at most `MaxChannels` (10) are open at once.
+
+A few rules keep the owner's money safe:
+
+- Receipts go only over HTTPS (plain HTTP only to localhost), and never follow a redirect.
+- Before a receipt is sent, it and its channel key are written to `agent.db`. A call with no
+  answer, or one that failed with 400 or more, sends the same receipt next time, and the API
+  charges it once.
+- One call adds at most one price to what the API can collect. When the API refuses a receipt
+  it already holds, the next receipt goes on top of it; any other refusal comes back to you as
+  a `RefusedError`.
+- The API saying a channel ended is checked on chain: the agent leaves a channel only when the
+  realm shows it closed, expired or used up. A channel still being opened is looked up by its
+  transaction before another is opened, and it counts toward `MaxChannels` until it is found,
+  refused, or too close to its expiry for the realm to take it.
+
+`agent.db` holds each channel's key unencrypted. Anyone who reads it can pay that channel's
+API up to its deposit, and nobody else, so keep it private: on Linux and macOS the file is
+created readable only by you. One `Agent` runs per file.
+
+The owner uses the `chit` command, which signs with the same session, even while the agent
+runs:
+
+```sh
+go install github.com/JaDi03/chit/cmd/chit@latest
+export CHIT_KEY_PASSWORD=...   # the agent-session key's password
+chit -key agent-session -owner g1... channels
+chit -key agent-session -owner g1... close 12
+chit -key agent-session -owner g1... reclaim
+```
+
+In PowerShell, set the password with `$env:CHIT_KEY_PASSWORD = "..."`. The defaults are
+`-network gnoland-1` and `-db agent.db`.
+
+`close` stops the agent signing on that channel, then closes it on chain with the latest
+receipt the API served or said it holds. The rest of a channel returns to the owner 24 hours
+after it ends (its close or its expiry), with `reclaim` or with `ReclaimDue` running about once
+an hour in the agent's process. Gas for `onyx-1` and `gnoland-1` is not measured yet: set
+`OpenGasWanted`, `OpenGasFee`, `CloseGasWanted` and `CloseGasFee` on the `chain.Network` there,
+and give `chit` the gas for `close` and `reclaim` with `-close-gas-wanted` and `-close-gas-fee`.
+Without gas, `close` changes nothing and says so.
+
 ## Requirements
 
 - Go 1.26 or newer (`go.mod`), at its latest patch release: `govulncheck` flags the standard
@@ -123,11 +200,14 @@ terminal and run the test in another:
 make -C gno-src/contribs/gnodev install
 make -C gno-src/gno.land install.gnokey
 cd gno && gnodev local -no-web ./p/chit/v1 ./r/chit/v1
-CHIT_GNODEV=1 go test -tags integration -run TestAgainstGnodev ./provider/
+CHIT_GNODEV=1 go test -tags integration -run Gnodev ./provider/ ./agent/
 ```
 
-It opens a channel, pays three calls plus one that fails and is not charged, settles, checks
-that a second settle sends nothing, closes the channel and checks the provider then refuses it.
+The provider test opens a channel, pays three calls plus one that fails and is not charged,
+settles, checks that a second settle sends nothing, closes the channel and checks the provider
+then refuses it. The agent test creates a session for a fresh key, limited to the Chit realm.
+The agent then pays three calls through a real provider, opening its channel from that
+session, and closes the channel with it.
 
 The Gno tests take a few seconds. The first run downloads the realm's dependencies
 (`gno.land/p/nt/avl/v0` and the test helpers) from the `gnoland-1` RPC into the gno module
