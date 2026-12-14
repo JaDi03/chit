@@ -25,6 +25,8 @@ func TestValidateSplitsRejects(t *testing.T) {
 		{"under 100%", []Split{{addrA, 4000}, {addrB, 5000}}, ErrSharesNotTotal},
 		{"over 100%", []Split{{addrA, 6000}, {addrB, 5000}}, ErrSharesNotTotal},
 		{"share above 100%", []Split{{addrA, 4294967295}}, ErrSharesNotTotal},
+		// without the per-share cap the uint32 sum would wrap to exactly 10000
+		{"shares that wrap to 100%", []Split{{addrA, 4294967295}, {addrB, 10001}}, ErrSharesNotTotal},
 	}
 	for _, c := range cases {
 		if err := ValidateSplits(c.splits); err != c.want {

@@ -158,6 +158,16 @@ func TestVerifyReceiptRejectsMalformedInput(t *testing.T) {
 	}
 }
 
+func TestEncodeReceiptAcceptsLongestFields(t *testing.T) {
+	longest := strings.Repeat("a", maxFieldLen)
+	if maxFieldLen != 65535 {
+		t.Fatalf("maxFieldLen is %d, want 65535", maxFieldLen)
+	}
+	if _, err := EncodeReceipt(longest, longest, 1, 1); err != nil {
+		t.Fatalf("fields of exactly 65535 bytes: %v", err)
+	}
+}
+
 func TestEncodeReceiptLengthPrefixesAvoidAmbiguity(t *testing.T) {
 	a, err := EncodeReceipt("ab", "c", 1, 1)
 	if err != nil {
