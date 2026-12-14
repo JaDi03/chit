@@ -4,20 +4,32 @@
     "rpcUrl": "http://127.0.0.1:26657",
     "realm": "gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1",
     "settleGasWanted": 20000000,
-    "settleGasFee": "2000000ugnot"
+    "settleGasFee": "2000000ugnot",
+    "openGasWanted": 30000000,
+    "openGasFee": "3000000ugnot",
+    "closeGasWanted": 20000000,
+    "closeGasFee": "2000000ugnot"
   },
   "onyx-1": {
     "chainId": "onyx-1",
     "rpcUrl": "https://rpc.onyx.testnets.gno.land:443",
     "realm": "gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1",
     "settleGasWanted": 0,
-    "settleGasFee": ""
+    "settleGasFee": "",
+    "openGasWanted": 0,
+    "openGasFee": "",
+    "closeGasWanted": 0,
+    "closeGasFee": ""
   },
   "gnoland-1": {
     "chainId": "gnoland-1",
     "rpcUrl": "https://rpc.gno.land:443",
     "realm": "gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1",
     "settleGasWanted": 0,
-    "settleGasFee": ""
+    "settleGasFee": "",
+    "openGasWanted": 0,
+    "openGasFee": "",
+    "closeGasWanted": 0,
+    "closeGasFee": ""
   }
 }

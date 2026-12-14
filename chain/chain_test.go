@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Answers of vm/qeval_json for GetChannel(1) from a local gnodev (gno v1.8.1):
@@ -62,5 +63,38 @@ func TestLookupNetwork(t *testing.T) {
 	}
 	if _, err := LookupNetwork("mainnet"); err == nil {
 		t.Fatal("unknown network accepted")
+	}
+}
+
+func TestParseOpenResult(t *testing.T) {
+	cases := map[string]uint64{"(7 uint64)": 7, "(7 uint64)\n": 7, "(12345 uint64)": 12345}
+	for in, want := range cases {
+		if got, err := parseOpenResult([]byte(in)); err != nil || got != want {
+			t.Errorf("%q: %d %v", in, got, err)
+		}
+	}
+	for _, in := range []string{"", "(0 uint64)", "(7 int64)", "x(7 uint64)", "(7 uint64) (8 uint64)", "(99999999999999999999 uint64)"} {
+		if _, err := parseOpenResult([]byte(in)); err == nil {
+			t.Errorf("%q accepted", in)
+		}
+	}
+}
+
+func TestTxNeedsGasAndSigner(t *testing.T) {
+	net, _ := LookupNetwork("gnoland-1")
+	c, err := Dial(net, nil, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Close(1, 0, make([]byte, 64)); !errors.Is(err, ErrGasNotSet) {
+		t.Fatalf("mainnet gas unset: %v", err)
+	}
+	net, _ = LookupNetwork("dev")
+	c, _ = Dial(net, nil, time.Second)
+	if _, err := c.OpenChannel(make([]byte, 32), "x", 1, 1, nil); err == nil {
+		t.Fatal("small-order key accepted")
+	}
+	if _, err := c.Reclaim(1, 0, make([]byte, 64)); err == nil {
+		t.Fatal("no signer accepted")
 	}
 }
