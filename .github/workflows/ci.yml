@@ -24,3 +24,32 @@ jobs:
         uses: golangci/golangci-lint-action@v9.3.0
         with:
           version: v2.16.0
+
+  gno:
+    runs-on: ubuntu-latest
+    env:
+      GNO_VERSION: v1.8.1
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/checkout@v7.0.1
+        with:
+          repository: gnolang/gno
+          ref: ${{ env.GNO_VERSION }}
+          path: .gno-src
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: .gno-src/go.mod
+          cache-dependency-path: .gno-src/go.sum
+      - name: Install gno
+        working-directory: .gno-src/gnovm
+        run: >-
+          go install -ldflags
+          "-X github.com/gnolang/gno/tm2/pkg/version.Version=${GNO_VERSION}
+          -X github.com/gnolang/gno/gnovm/pkg/gnoenv._GNOROOT=${GITHUB_WORKSPACE}/.gno-src"
+          ./cmd/gno
+      - name: Lint
+        working-directory: gno
+        run: gno lint ./...
+      - name: Test
+        working-directory: gno
+        run: gno test ./...
