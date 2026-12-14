@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -79,8 +80,9 @@ var (
 	// ErrNoChitOffer means the 402 offers no chit payment on this agent's
 	// network and realm.
 	ErrNoChitOffer = errors.New("agent: the API offers no chit payment on this network and realm")
-	// ErrPriceTooHigh means the API asks more than MaxPrice.
-	ErrPriceTooHigh = errors.New("agent: the API asks more than MaxPrice")
+	// ErrPriceTooHigh means the API asks more than the call's limit, which
+	// is MaxPrice unless PayUpTo set a lower one.
+	ErrPriceTooHigh = errors.New("agent: the API asks more than the price limit")
 	// ErrTooManyChannels means MaxChannels are open and none pays this API.
 	ErrTooManyChannels = errors.New("agent: MaxChannels channels are open")
 	// ErrOpenPending means a channel for this API was sent to the chain and
@@ -183,22 +185,49 @@ func (e *RefusedError) Unwrap() error { return ErrPaymentRefused }
 // answer; the caller closes its body. An answer of 400 or more is not
 // charged: its receipt is sent again with the next call to that API.
 func (a *Agent) Pay(ctx context.Context, req *http.Request) (*http.Response, error) {
+	resp, _, err := a.PayUpTo(ctx, req, a.cfg.MaxPrice)
+	return resp, err
+}
+
+// Payment says what a call paid. Price is zero when the API did not ask for
+// a chit payment.
+type Payment struct {
+	// Price is what the API asked for this call, in ugnot.
+	Price int64
+	// Receivers are the API's splits, as g1...:bps pairs.
+	Receivers string
+	// ChannelID and Total are the channel and the running total of the
+	// receipt sent, once one was.
+	ChannelID uint64
+	Total     int64
+}
+
+// ErrAboveMaxPrice means a call's limit is above the owner's MaxPrice.
+var ErrAboveMaxPrice = errors.New("agent: the limit for this call is above MaxPrice")
+
+// PayUpTo is Pay with a lower price limit for this one call: the API is paid
+// only if it asks limit or less. limit can never exceed MaxPrice.
+func (a *Agent) PayUpTo(ctx context.Context, req *http.Request, limit int64) (*http.Response, Payment, error) {
+	if limit <= 0 || limit > a.cfg.MaxPrice {
+		return nil, Payment{}, ErrAboveMaxPrice
+	}
 	if err := checkURL(req); err != nil {
-		return nil, err
+		return nil, Payment{}, err
 	}
 	if req.Body != nil && req.Body != http.NoBody && req.GetBody == nil {
-		return nil, ErrBodyNotReplayable
+		return nil, Payment{}, ErrBodyNotReplayable
 	}
 	resp, err := a.send(ctx, req, "")
 	if err != nil || resp.StatusCode != http.StatusPaymentRequired {
-		return resp, err
+		return resp, Payment{}, err
 	}
 	header := resp.Header.Get(x402.HeaderRequired)
 	drain(resp)
-	offer, price, err := a.offer(header)
+	offer, price, err := a.offer(header, limit)
 	if err != nil {
-		return nil, err
+		return nil, Payment{}, err
 	}
+	pay := Payment{Price: price, Receivers: offer.Extra.Splits}
 
 	// One call adds at most one price: a receipt already signed may be sent
 	// again (the API holds it either way), but only one new one is signed.
@@ -206,41 +235,76 @@ func (a *Agent) Pay(ctx context.Context, req *http.Request) (*http.Response, err
 	for range 3 {
 		row, err := a.channelFor(ctx, offer, price)
 		if err != nil {
-			return nil, err
+			return nil, pay, err
 		}
 		resp, reason, sent, err := a.paid(ctx, req, row, offer, price)
 		if errors.Is(err, errSkip) {
 			continue
 		}
+		pay.ChannelID, pay.Total = row.ChannelID, sent.total
 		if err != nil {
-			return nil, err
+			return nil, pay, err
 		}
 		refused := &RefusedError{Status: http.StatusPaymentRequired, Reason: reason}
 		switch reason {
 		case "":
-			return resp, nil
+			return resp, pay, nil
 		case x402.ReasonTotalTooLow:
 			if sent.fresh {
-				return nil, refused
+				return nil, pay, refused
 			}
 			// the API says it holds the receipt sent again: the next one goes
 			// on top of it
 			if err := a.store.consume(ctx, row.Key, sent.total); err != nil {
-				return nil, err
+				return nil, pay, err
 			}
 		case x402.ReasonChannelEnded, x402.ReasonUnknownChannel, x402.ReasonInsufficientFunds:
 			ended, err := a.endedOnChain(ctx, row, offer, sent.total)
 			if err != nil {
-				return nil, err
+				return nil, pay, err
 			}
 			if !ended || sent.fresh {
-				return nil, refused
+				return nil, pay, refused
 			}
 		default:
-			return nil, refused
+			return nil, pay, refused
 		}
 	}
-	return nil, &RefusedError{Status: http.StatusPaymentRequired, Reason: "retries exhausted"}
+	return nil, pay, &RefusedError{Status: http.StatusPaymentRequired, Reason: "retries exhausted"}
+}
+
+// ErrNotChitAPI means the URL answered without asking for a chit payment.
+var ErrNotChitAPI = errors.New("agent: the URL did not ask for a chit payment")
+
+// Quote asks url, with a GET and no payment, what it charges. It returns the
+// price and receivers of the offer this agent would pay, ErrPriceTooHigh
+// (with the price) when it asks more than MaxPrice, or ErrNotChitAPI with
+// the status when it answered without a 402.
+func (a *Agent) Quote(ctx context.Context, url string) (Payment, int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return Payment{}, 0, err
+	}
+	if err := checkURL(req); err != nil {
+		return Payment{}, 0, err
+	}
+	resp, err := a.send(ctx, req, "")
+	if err != nil {
+		return Payment{}, 0, err
+	}
+	drain(resp)
+	if resp.StatusCode != http.StatusPaymentRequired {
+		return Payment{}, resp.StatusCode, ErrNotChitAPI
+	}
+	offer, price, err := a.offer(resp.Header.Get(x402.HeaderRequired), math.MaxInt64)
+	if err != nil {
+		return Payment{}, resp.StatusCode, err
+	}
+	q := Payment{Price: price, Receivers: offer.Extra.Splits}
+	if price > a.cfg.MaxPrice {
+		return q, resp.StatusCode, ErrPriceTooHigh
+	}
+	return q, resp.StatusCode, nil
 }
 
 // endedOnChain reads row's channel from the realm and, if the realm shows
@@ -267,8 +331,9 @@ func (a *Agent) endedOnChain(ctx context.Context, row Row, offer x402.Requiremen
 }
 
 // offer picks the chit offer of a PAYMENT-REQUIRED header that matches this
-// agent's network and realm, whatever else the API lists.
-func (a *Agent) offer(header string) (x402.Requirements, int64, error) {
+// agent's network and realm, whatever else the API lists, and refuses a
+// price above limit.
+func (a *Agent) offer(header string, limit int64) (x402.Requirements, int64, error) {
 	var pr x402.PaymentRequired
 	if err := x402.Decode(header, &pr); err != nil || pr.X402Version != x402.Version {
 		return x402.Requirements{}, 0, ErrNoChitOffer
@@ -283,7 +348,7 @@ func (a *Agent) offer(header string) (x402.Requirements, int64, error) {
 		if err != nil || price <= 0 || strconv.FormatInt(price, 10) != r.Amount {
 			continue
 		}
-		if price > a.cfg.MaxPrice {
+		if price > limit {
 			return x402.Requirements{}, 0, ErrPriceTooHigh
 		}
 		parsed, err := receipt.ParseSplits(r.Extra.Splits)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,7 +13,7 @@ import (
 func TestChannelsListsAnEmptyFile(t *testing.T) {
 	var out bytes.Buffer
 	db := filepath.Join(t.TempDir(), "agent.db")
-	if err := run([]string{"-network", "dev", "-db", db, "channels"}, &out); err != nil {
+	if err := run([]string{"-network", "dev", "-db", db, "channels"}, &out, io.Discard); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(out.String(), "CHANNEL") {
@@ -52,7 +53,7 @@ func TestUsageErrors(t *testing.T) {
 		{"-network", "dev", "-db", db, "-key", "k", "-owner", "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5", "-home", t.TempDir(), "close", "0"},
 		{"-network", "dev", "-db", db, "-key", "k", "-owner", "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5", "-home", t.TempDir(), "fly"},
 	} {
-		if err := run(args, &bytes.Buffer{}); err == nil {
+		if err := run(args, &bytes.Buffer{}, io.Discard); err == nil {
 			t.Errorf("%v accepted", args)
 		}
 	}

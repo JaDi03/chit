@@ -843,6 +843,63 @@ func TestGivenUpOpeningIsNeverSent(t *testing.T) {
 	}
 }
 
+// A call's own limit is below the owner's: the API is paid only within it,
+// and no call may raise it above MaxPrice.
+func TestPayUpToKeepsTheCallsLimit(t *testing.T) {
+	e := newEnv(t)
+	req := func() *http.Request {
+		r, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, e.srv.URL, nil)
+		return r
+	}
+	refused := func(limit int64, want error) {
+		t.Helper()
+		resp, _, err := e.agent.PayUpTo(context.Background(), req(), limit)
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		if !errors.Is(err, want) {
+			t.Fatalf("limit %d: %v", limit, err)
+		}
+	}
+	refused(price-1, ErrPriceTooHigh)
+	for _, limit := range []int64{0, -1, 501} {
+		refused(limit, ErrAboveMaxPrice)
+	}
+	if n := e.chain.opens.Load(); n != 0 {
+		t.Fatalf("%d channels opened", n)
+	}
+	resp, pay, err := e.agent.PayUpTo(context.Background(), req(), price)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if pay.Price != price || pay.Receivers != e.splits || pay.ChannelID == 0 || pay.Total != price {
+		t.Fatalf("%+v", pay)
+	}
+}
+
+// Quote asks the price without paying; a URL that does not ask for a chit
+// payment says so with its status.
+func TestQuote(t *testing.T) {
+	e := newEnv(t)
+	q, status, err := e.agent.Quote(context.Background(), e.srv.URL)
+	if err != nil || status != http.StatusPaymentRequired || q.Price != price || q.Receivers != e.splits {
+		t.Fatalf("%+v %d %v", q, status, err)
+	}
+	free := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "secret") }))
+	defer free.Close()
+	if _, status, err := e.agent.Quote(context.Background(), free.URL); !errors.Is(err, ErrNotChitAPI) || status != http.StatusOK {
+		t.Fatalf("%d %v", status, err)
+	}
+	dear := offerServer(t, func(r *x402.Requirements) { r.Amount = "501" })
+	if q, _, err := e.agent.Quote(context.Background(), dear.URL); !errors.Is(err, ErrPriceTooHigh) || q.Price != 501 {
+		t.Fatalf("%+v %v", q, err)
+	}
+	if e.chain.opens.Load() != 0 || e.served.Load() != 0 {
+		t.Fatal("a quote paid or was served")
+	}
+}
+
 func TestOneAgentPerFile(t *testing.T) {
 	e := newEnv(t)
 	if _, err := New(e.agent.cfg, e.store, e.chain, e.dbPath); err == nil {

@@ -27,7 +27,8 @@ Status: under construction for the Gnome Tavern hackathon. Nothing here is deplo
 
   A session key of the owner can open, close and reclaim for them.
 - `agent`: the Go package an AI agent uses to pay those APIs, and `cmd/chit`, the owner's
-  command to list, close and reclaim the agent's channels (see "Pay for an API" below).
+  command to list, close and reclaim the agent's channels, pay an API from the terminal, or
+  let a chatbot pay through MCP (see "Pay for an API" below).
 - `provider`: the Go package an API adds to charge per call (see "Charge for an API" below).
   `receipt`, `x402` and `chain` hold the receipt check in Go, the HTTP payment headers and the
   realm client it uses. The wire format is in [docs/scheme-chit.md](docs/scheme-chit.md).
@@ -164,6 +165,47 @@ an hour in the agent's process. Gas for `onyx-1` and `gnoland-1` is not measured
 `OpenGasWanted`, `OpenGasFee`, `CloseGasWanted` and `CloseGasFee` on the `chain.Network` there,
 and give `chit` the gas for `close` and `reclaim` with `-close-gas-wanted` and `-close-gas-fee`.
 Without gas, `close` changes nothing and says so.
+
+### Pay from the terminal or a chatbot
+
+`chit pay` and `chit mcp` are an agent of their own, with the owner's limits as flags.
+`-max-price` (the most one call may cost) and `-deposit` (what each new channel locks) are
+required, and `-max-channels` defaults to 10. On networks without measured gas, add
+`-open-gas-wanted` and `-open-gas-fee` for opening channels.
+
+```sh
+chit -key agent-session -owner g1... -max-price 1000 -deposit 100000 pay https://api.example.com/weather
+```
+
+The API's answer goes to standard output, so it can be piped. What the call paid, to whom and
+on which channel goes to standard error. `-method POST -body '{...}'` sends a JSON body.
+
+`chit mcp` serves the same payments to a chatbot on your computer over MCP (stdio). In the
+chatbot's MCP settings, add a server that runs `chit` with these arguments, and give it the
+password in its environment:
+
+```json
+{
+  "command": "chit",
+  "args": ["-key", "agent-session", "-owner", "g1...", "-max-price", "1000", "-deposit", "100000", "mcp"],
+  "env": { "CHIT_KEY_PASSWORD": "..." }
+}
+```
+
+`chit mcp` checks the password when it starts, before it reaches the network. The chatbot then
+has two tools. `chit_quote` asks an API its price and pays nothing. `chit_pay` sends the API a
+GET and pays at most `max_price`, or `-max-price` when the model leaves it out, and never more
+than `-max-price`. A `max_price` below 1 is refused. Your chatbot decides how it asks you to
+approve each tool call; Chit adds no prompt of its own.
+
+`chit_pay` returns the API's answer only when the API asked for a chit payment, and only if it
+is text, cut at 64 KiB. For any other URL, both tools give the model the same short refusal,
+whether something answered there or nothing did, so the model cannot use them to look around
+your network. The full error goes to the log. Logs go to standard error, never to the MCP
+stream. To pay an API with a POST, use `chit pay`.
+
+One agent runs per `agent.db`, so `chit pay` refuses to start while `chit mcp` or your own
+agent holds the file. `channels`, `close` and `reclaim` still work.
 
 ## Requirements
 
