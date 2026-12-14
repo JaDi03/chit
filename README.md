@@ -26,6 +26,9 @@ Status: under construction for the Gnome Tavern hackathon. Nothing here is deplo
     closes the channel; the realm does not enforce it.
 
   A session key of the owner can open, close and reclaim for them.
+- `provider`: the Go package an API adds to charge per call (see "Charge for an API" below).
+  `receipt`, `x402` and `chain` hold the receipt check in Go, the HTTP payment headers and the
+  realm client it uses. The wire format is in [docs/scheme-chit.md](docs/scheme-chit.md).
   `GetChannel` returns one channel's key, receivers, amounts and times for providers and agent
   clients (read it with `vm/qeval`). `Render` shows a summary of the realm, one channel, or up
   to 50 channels of an owner.
@@ -39,9 +42,56 @@ happens after a channel's settle deadline, the provider can no longer settle tha
 and the unsettled amount goes to the owner when they `Reclaim`, unless the receipt they pass
 to `Reclaim` pays it.
 
+## Charge for an API
+
+```sh
+go get github.com/JaDi03/chit
+```
+
+Wrap each paid route with its price in ugnot. Shortened from `provider/example_test.go`,
+which checks every error:
+
+```go
+net, _ := chain.LookupNetwork("gnoland-1")
+reader, _ := chain.Dial(net, nil, 10*time.Second)
+store, _ := provider.OpenStore("chit.db")
+p, _ := provider.New(provider.Config{
+	Network: net,
+	Splits:  "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5:10000",
+}, store, reader)
+
+mux.Handle("/weather", p.Protect(1000, weather))
+```
+
+`Splits` names who gets paid, with shares in basis points that add up to 10000, written as
+`g1...:bps` with no leading zeros. `New` refuses any other spelling, because the realm stores
+splits in this form and a channel must match it exactly. An agent that calls `/weather` without
+paying gets `402` with the price. When it calls again with a signed receipt, the package checks
+the receipt against the channel on chain and writes it to `chit.db` before your handler runs.
+The receipt only counts if your handler answers with a status below 400. On a 4xx, a 5xx or a
+panic the agent is not charged and may send the same receipt again.
+
+Each channel takes one paid call at a time: a second call on it gets `409` until the first
+one returns, however long that takes. A server timeout does not stop a handler that hangs, so
+give your handler's own work a deadline (for example `context.WithTimeout` on its outside calls).
+
+To collect, call `SettleAll` with a client that signs with your gnokey key
+(`ExampleProvider_SettleAll` in the same file). It sends one `Settle` transaction per channel
+with new receipts, and you pay its gas. A channel stays settleable until 24 hours after it
+ends (its close or its expiry), so run it more often than that, for example once an hour.
+Run it in the same process as your API, with the same `Provider`: `OpenStore` locks
+`chit.db` through a `chit.db.lock` file next to it until `Close`, and a second `OpenStore` on
+that file fails, from this process or another. Keep `chit.db` on a local disk, where that lock
+holds.
+
+Keep `chit.db` private and backed up: the receipts in it are the money you are owed. The network settings (chain ID, RPC URL, realm path, gas for `Settle`) are in
+`chain/networks.json`. Gas for `onyx-1` and `gnoland-1` is not measured yet, so set
+`SettleGasWanted` and `SettleGasFee` on the `chain.Network` before calling `SettleAll` there.
+
 ## Requirements
 
-- Go 1.25.9 or newer (`go.mod`)
+- Go 1.26 or newer (`go.mod`), at its latest patch release: `govulncheck` flags the standard
+  library of older patches
 - golangci-lint v2.16.0 (https://golangci-lint.run/welcome/install/)
 - gno v1.8.1, built from source (needs git and make; on Linux or macOS, see Verify):
 
@@ -61,8 +111,23 @@ to `Reclaim` pays it.
 go build ./...
 go vet ./...
 golangci-lint run
+go test ./...
 cd gno && gno lint ./... && gno test ./...
 ```
+
+The Go tests replace the chain with fake data. One more test runs the provider against a local
+chain. Install `gnodev` and `gnokey` from the same `gno-src` clone, start the chain in one
+terminal and run the test in another:
+
+```sh
+make -C gno-src/contribs/gnodev install
+make -C gno-src/gno.land install.gnokey
+cd gno && gnodev local -no-web ./p/chit/v1 ./r/chit/v1
+CHIT_GNODEV=1 go test -tags integration -run TestAgainstGnodev ./provider/
+```
+
+It opens a channel, pays three calls plus one that fails and is not charged, settles, checks
+that a second settle sends nothing, closes the channel and checks the provider then refuses it.
 
 The Gno tests take a few seconds. The first run downloads the realm's dependencies
 (`gno.land/p/nt/avl/v0` and the test helpers) from the `gnoland-1` RPC into the gno module
