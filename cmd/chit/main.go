@@ -1,13 +1,16 @@
 // Command chit lets the owner of an agent's channels list them, close one and
-// reclaim what is left of the ended ones. It signs with the agent's session
-// key and works while the agent runs.
+// reclaim what is left of the ended ones, and pays chit APIs from the
+// terminal or from a chatbot. It signs with the agent's session key.
 //
 //	chit [flags] channels
 //	chit [flags] close <channel-id>
 //	chit [flags] reclaim
+//	chit [flags] pay [-method GET|POST] [-body text] <url>
+//	chit [flags] mcp
 //
 // The session key's password is read from CHIT_KEY_PASSWORD. Networks with no
-// measured gas for Close and Reclaim need -close-gas-wanted and -close-gas-fee.
+// measured gas need -open-gas-wanted and -open-gas-fee (pay, mcp) and
+// -close-gas-wanted and -close-gas-fee (close, reclaim).
 package main
 
 import (
@@ -16,24 +19,47 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
+	"os/signal"
 	"strconv"
 	"text/tabwriter"
 	"time"
+
+	"github.com/gnolang/gno/gno.land/pkg/gnoclient"
 
 	"github.com/JaDi03/chit/agent"
 	"github.com/JaDi03/chit/chain"
 )
 
 func main() {
-	if err := run(os.Args[1:], os.Stdout); err != nil {
+	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "chit:", err)
 		os.Exit(1)
 	}
 }
 
-func run(args []string, out io.Writer) error {
+// signerFor returns the session signer, checked offline: a wrong password
+// or key name fails here, before anything is sent.
+var signerFor = func(home, key, owner, chainID string) (gnoclient.Signer, error) {
+	s, err := agent.SessionSigner(home, key, os.Getenv("CHIT_KEY_PASSWORD"), owner, chainID)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.Validate(); err != nil {
+		return nil, fmt.Errorf("session key %q: %w", key, err)
+	}
+	return s, nil
+}
+
+// dial connects to the network with the session signer.
+var dial = func(net chain.Network, s gnoclient.Signer) (agent.Chain, error) {
+	return chain.Dial(net, s, 30*time.Second)
+}
+
+func run(args []string, out, errOut io.Writer) error {
 	fs := flag.NewFlagSet("chit", flag.ContinueOnError)
+	fs.SetOutput(errOut)
 	network := fs.String("network", "gnoland-1", "network: dev, onyx-1 or gnoland-1")
 	db := fs.String("db", "agent.db", "the agent's channel file")
 	home := fs.String("home", "", "gnokey home with the session key (default: gnokey's)")
@@ -41,11 +67,12 @@ func run(args []string, out io.Writer) error {
 	owner := fs.String("owner", "", "the owner's g1 address the session acts for")
 	gasWanted := fs.Int64("close-gas-wanted", 0, "gas wanted for close and reclaim (default: the network's)")
 	gasFee := fs.String("close-gas-fee", "", "gas fee for close and reclaim, such as 2000000ugnot (default: the network's)")
+	lim := limitFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() == 0 {
-		return errors.New("usage: chit [flags] channels | close <channel-id> | reclaim")
+		return errors.New("usage: chit [flags] channels | close <channel-id> | reclaim | pay <url> | mcp")
 	}
 	net, err := chain.LookupNetwork(*network)
 	if err != nil {
@@ -54,30 +81,50 @@ func run(args []string, out io.Writer) error {
 	if err := closeGas(&net, *gasWanted, *gasFee); err != nil {
 		return err
 	}
+	cmd := fs.Arg(0)
+	if cmd == "pay" || cmd == "mcp" {
+		// limits are checked before any file, key or network is touched
+		if err := lim.apply(&net); err != nil {
+			return err
+		}
+	}
 	store, err := agent.OpenStore(*db)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = store.Close() }()
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer stop()
 
-	if fs.Arg(0) == "channels" {
+	if cmd == "channels" {
 		return list(ctx, out, store, net)
 	}
 	if *key == "" || *owner == "" {
 		return errors.New("-key and -owner are required to sign")
 	}
-	signer, err := agent.SessionSigner(*home, *key, os.Getenv("CHIT_KEY_PASSWORD"), *owner, net.ChainID)
+	signer, err := signerFor(*home, *key, *owner, net.ChainID)
 	if err != nil {
 		return err
 	}
-	client, err := chain.Dial(net, signer, 30*time.Second)
+	client, err := dial(net, signer)
 	if err != nil {
 		return err
+	}
+	if cmd == "pay" || cmd == "mcp" {
+		logger := slog.New(slog.NewTextHandler(errOut, nil))
+		a, err := agent.New(lim.config(net, logger), store, client, *db)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = a.Close() }()
+		if cmd == "pay" {
+			return pay(ctx, a, lim.maxPrice, fs.Args()[1:], out, errOut)
+		}
+		return serveMCP(ctx, a, lim.maxPrice, logger)
 	}
 	o := &agent.Owner{Network: net, Store: store, Chain: client}
 
-	switch fs.Arg(0) {
+	switch cmd {
 	case "close":
 		if fs.NArg() != 2 {
 			return errors.New("usage: chit close <channel-id>")
