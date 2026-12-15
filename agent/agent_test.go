@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -55,6 +56,10 @@ type fakeChain struct {
 	behind bool
 	// lookupErr, when set, is what OpenedChannel answers
 	lookupErr error
+	// reclaimErr, when set, is what Reclaim answers; reclaimTries counts the
+	// Reclaim transactions sent
+	reclaimErr   error
+	reclaimTries int
 }
 
 func newFakeChain() *fakeChain {
@@ -136,6 +141,10 @@ func (f *fakeChain) Close(id uint64, total int64, sig []byte) (string, error) {
 func (f *fakeChain) Reclaim(id uint64, total int64, sig []byte) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.reclaimTries++
+	if f.reclaimErr != nil {
+		return "", f.reclaimErr
+	}
 	if err := f.pay(id, total, sig); err != nil {
 		return "", err
 	}
@@ -828,6 +837,108 @@ func TestReclaimDue(t *testing.T) {
 	}
 }
 
+// The chain charges the fee of an OpenChannel that runs and fails: each one
+// holds its place in MaxChannels for 24 hours, so failed openings cost at most
+// MaxChannels fees a day. One that never left (no hash) costs nothing and is
+// not counted.
+func TestRefusedOpensHoldTheirPlace(t *testing.T) {
+	e := newEnv(t)
+	e.agent.cfg.MaxChannels = 2
+	unsent, err := e.store.addOpening(context.Background(), Row{ChainID: testChain, Realm: testRealm,
+		Splits: e.splits, Seed: make([]byte, 32), Deposit: 1000, ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		OpenedAt: time.Now().Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.store.failOpening(context.Background(), unsent, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	e.chain.openErr = chain.ErrTxFailed
+	for range 2 {
+		if _, err := e.get(e.srv.URL); !errors.Is(err, chain.ErrTxFailed) {
+			t.Fatal(err)
+		}
+	}
+	if _, err := e.get(e.srv.URL); !errors.Is(err, ErrTooManyChannels) {
+		t.Fatalf("third try: %v", err)
+	}
+	if n := e.chain.opens.Load(); n != 2 {
+		t.Fatalf("%d openings sent, want 2", n)
+	}
+
+	e.chain.openErr = nil
+	e.agent.cfg.Now = func() time.Time { return time.Now().Add(failedTxHold + time.Minute) }
+	e.mustPay(http.StatusOK)
+	if n := e.chain.opens.Load(); n != 3 {
+		t.Fatalf("%d openings sent, want 3", n)
+	}
+}
+
+// A transaction the node refuses before running it costs nothing: the opening
+// does not hold a place and can be sent again at once, and so can a Reclaim.
+func TestRejectedTxIsNotHeld(t *testing.T) {
+	e := newEnv(t)
+	e.agent.cfg.MaxChannels = 1
+	rejected := fmt.Errorf("%w: %w", chain.ErrTxFailed, chain.ErrTxRejected)
+	e.chain.openErr = rejected
+	for range 2 {
+		if _, err := e.get(e.srv.URL); !errors.Is(err, chain.ErrTxRejected) {
+			t.Fatal(err)
+		}
+	}
+	if n := e.chain.opens.Load(); n != 2 {
+		t.Fatalf("%d openings sent, want 2", n)
+	}
+	for _, r := range e.rows() {
+		if r.State != StateFailed || r.OpenTx != "" {
+			t.Fatalf("rejected opening kept: %+v", r)
+		}
+	}
+	e.chain.openErr = nil
+	e.mustPay(http.StatusOK)
+
+	r := e.rows()[2]
+	e.owner.Now = func() time.Time { return time.Unix(receipt.Deadline(r.ExpiresAt, 0), 0) }
+	e.chain.reclaimErr = rejected
+	for range 2 {
+		if res, _ := e.owner.ReclaimDue(context.Background()); len(res) != 1 || !errors.Is(res[0].Err, chain.ErrTxRejected) {
+			t.Fatalf("%+v", res)
+		}
+	}
+	if e.chain.reclaimTries != 2 {
+		t.Fatalf("%d reclaims sent, want 2", e.chain.reclaimTries)
+	}
+}
+
+// A Reclaim that ran and failed on chain is not sent again for 24 hours.
+func TestRefusedReclaimWaits(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	r := e.rows()[0]
+	at := time.Unix(receipt.Deadline(r.ExpiresAt, 0), 0)
+	e.owner.Now = func() time.Time { return at }
+	e.chain.reclaimErr = chain.ErrTxFailed
+	if res, err := e.owner.ReclaimDue(context.Background()); err != nil || len(res) != 1 || !errors.Is(res[0].Err, chain.ErrTxFailed) {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if res, _ := e.owner.ReclaimDue(context.Background()); len(res) != 1 || !errors.Is(res[0].Err, ErrReclaimWait) {
+		t.Fatalf("second run: %+v", res)
+	}
+	if e.chain.reclaimTries != 1 {
+		t.Fatalf("%d reclaims sent, want 1", e.chain.reclaimTries)
+	}
+
+	e.chain.reclaimErr = nil
+	e.owner.Now = func() time.Time { return at.Add(failedTxHold) }
+	if res, err := e.owner.ReclaimDue(context.Background()); err != nil || len(res) != 1 || res[0].Err != nil {
+		t.Fatalf("after the wait: %+v %v", res, err)
+	}
+	if got := e.rows()[0].State; got != StateReclaimed {
+		t.Fatal(got)
+	}
+}
+
 // An OpenChannel with no answer is found by its hash later; one the chain
 // refused is not counted.
 func TestUnansweredOpenIsFoundLater(t *testing.T) {
@@ -1244,6 +1355,9 @@ func (e *env) toOldSchema() {
 			e.t.Fatal(err)
 		}
 	}
+	if _, err := db.Exec(`ALTER TABLE channels DROP COLUMN reclaim_failed_at`); err != nil {
+		e.t.Fatal(err)
+	}
 	if _, err := db.Exec(`DELETE FROM maybe_held`); err != nil {
 		e.t.Fatal(err)
 	}
@@ -1321,6 +1435,9 @@ func TestOldAgentDBIsMigratedOnce(t *testing.T) {
 	}
 	if cols != 1 || held != 1 {
 		t.Fatalf("base columns %d, lost receipts recorded %d", cols, held)
+	}
+	if err := e.store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('channels') WHERE name = 'reclaim_failed_at'`).Scan(&cols); err != nil || cols != 1 {
+		t.Fatalf("reclaim_failed_at columns %d %v", cols, err)
 	}
 }
 

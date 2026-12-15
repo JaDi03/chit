@@ -38,7 +38,8 @@ CREATE TABLE IF NOT EXISTS channels (
 	signed_sig BLOB,
 	acked      INTEGER NOT NULL DEFAULT 0,
 	acked_sig  BLOB,
-	base       INTEGER NOT NULL DEFAULT 0
+	base       INTEGER NOT NULL DEFAULT 0,
+	reclaim_failed_at INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS channels_id ON channels (chain_id, realm, channel_id);
 CREATE TABLE IF NOT EXISTS maybe_held (
@@ -67,6 +68,9 @@ type Row struct {
 	// Base is a receipt the API refused as too low when it was sent again:
 	// the next receipt goes on top of it, but closing never pays it.
 	Base int64
+	// ReclaimFailedAt is when the chain last refused this channel's Reclaim
+	// (0 for never): the fee of a failed transaction is still charged.
+	ReclaimFailedAt int64
 }
 
 // next is the total a new receipt adds its price to.
@@ -107,10 +111,10 @@ func OpenStore(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
-// migrate brings an agent.db written before the base column up to date, in
-// one transaction that a second process opening the file waits for. A
-// receipt that file sent with no answer may be held by the API, so it is
-// recorded as one the next dearer call can go on top of.
+// migrate brings an agent.db written before the base or reclaim_failed_at
+// column up to date, in one transaction that a second process opening the
+// file waits for. A receipt that file sent with no answer may be held by the
+// API, so it is recorded as one the next dearer call can go on top of.
 func migrate(db *sql.DB) error {
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, nil)
@@ -118,19 +122,31 @@ func migrate(db *sql.DB) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	var n int
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('channels') WHERE name = 'base'`).Scan(&n); err != nil {
+	has := func(col string) (bool, error) {
+		var n int
+		err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('channels') WHERE name = ?`, col).Scan(&n)
+		return n == 1, err
+	}
+	ok, err := has("base")
+	if err != nil {
 		return err
 	}
-	if n == 1 {
-		return tx.Commit()
+	if !ok {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE channels ADD COLUMN base INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO maybe_held (key, total)
+			SELECT key, signed FROM channels WHERE signed > acked`); err != nil {
+			return err
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `ALTER TABLE channels ADD COLUMN base INTEGER NOT NULL DEFAULT 0`); err != nil {
+	if ok, err = has("reclaim_failed_at"); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO maybe_held (key, total)
-		SELECT key, signed FROM channels WHERE signed > acked`); err != nil {
-		return err
+	if !ok {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE channels ADD COLUMN reclaim_failed_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -139,7 +155,7 @@ func migrate(db *sql.DB) error {
 func (s *Store) Close() error { return s.db.Close() }
 
 const rowColumns = `key, chain_id, realm, splits, coalesce(channel_id, 0), open_tx, seed, deposit, expires_at, opened_at,
-	state, signed, signed_sig, acked, acked_sig, base`
+	state, signed, signed_sig, acked, acked_sig, base, reclaim_failed_at`
 
 type scanner interface{ Scan(...any) error }
 
@@ -147,7 +163,7 @@ func scanRow(sc scanner) (Row, error) {
 	var r Row
 	var id int64
 	err := sc.Scan(&r.Key, &r.ChainID, &r.Realm, &r.Splits, &id, &r.OpenTx, &r.Seed, &r.Deposit, &r.ExpiresAt,
-		&r.OpenedAt, &r.State, &r.Signed, &r.SignedSig, &r.Acked, &r.AckedSig, &r.Base)
+		&r.OpenedAt, &r.State, &r.Signed, &r.SignedSig, &r.Acked, &r.AckedSig, &r.Base, &r.ReclaimFailedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Row{}, ErrNoRow
 	}
@@ -244,6 +260,23 @@ func (s *Store) failOpening(ctx context.Context, key int64, tx string) (Row, err
 		return Row{}, err
 	}
 	return s.get(ctx, key)
+}
+
+// dropOpening gives up an opening that is still the one with tx and that
+// never reached a block, so no fee was charged: its hash is cleared, and the
+// row does not hold a place in MaxChannels. It returns the row as stored.
+func (s *Store) dropOpening(ctx context.Context, key int64, tx string) (Row, error) {
+	if _, err := s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE channels SET state = ?, open_tx = ''
+		WHERE key = ? AND state = ? AND open_tx = ?`, StateFailed, key, StateOpening, tx); err != nil {
+		return Row{}, err
+	}
+	return s.get(ctx, key)
+}
+
+// setReclaimFailed records when the chain refused the row's Reclaim.
+func (s *Store) setReclaimFailed(ctx context.Context, key, at int64) error {
+	_, err := s.db.ExecContext(context.WithoutCancel(ctx), `UPDATE channels SET reclaim_failed_at = ? WHERE key = ?`, at, key)
+	return err
 }
 
 // errNotOpen means the channel stopped taking receipts meanwhile (chit

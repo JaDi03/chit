@@ -88,8 +88,13 @@ var (
 	ErrGasNotSet = errors.New("chain: gas wanted and gas fee are not set for this transaction on this network")
 	// ErrTxNotFound means the chain has no transaction with that hash (yet).
 	ErrTxNotFound = errors.New("chain: transaction not found")
-	// ErrTxFailed means the transaction was included and failed.
+	// ErrTxFailed means the transaction was included and failed, or was
+	// refused (then it also matches ErrTxRejected).
 	ErrTxFailed = errors.New("chain: transaction failed")
+	// ErrTxRejected means the node refused the transaction before running it
+	// (fee below the gas price, balance too low, wrong sequence): it never
+	// reached a block and no fee was charged.
+	ErrTxRejected = errors.New("chain: transaction rejected before it ran")
 )
 
 // Client talks to one network.
@@ -254,11 +259,20 @@ func (c *Client) call(gasWanted int64, gasFee string, msg vm.MsgCall, onSigned f
 		}
 	}
 	res, err := c.gc.BroadcastTxCommit(signed)
-	if err != nil && res != nil {
-		// the node answered: the transaction was refused or failed
-		return hash, res, fmt.Errorf("%w: %w", ErrTxFailed, err)
+	return hash, res, txError(res, err)
+}
+
+// txError tells a transaction the node refused before running it (no fee
+// charged) from one that ran and failed (fee charged), as gnoclient returns
+// both with an answer.
+func txError(res *ctypes.ResultBroadcastTxCommit, err error) error {
+	if err == nil || res == nil {
+		return err
 	}
-	return hash, res, err
+	if res.CheckTx.IsErr() {
+		return fmt.Errorf("%w: %w: %w", ErrTxFailed, ErrTxRejected, err)
+	}
+	return fmt.Errorf("%w: %w", ErrTxFailed, err)
 }
 
 // qevalJSON is the shape of a vm/qeval_json answer: one typed value per

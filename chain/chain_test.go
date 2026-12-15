@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	abci "github.com/gnolang/gno/tm2/pkg/bft/abci/types"
+	ctypes "github.com/gnolang/gno/tm2/pkg/bft/rpc/core/types"
 )
 
 // Answers of vm/qeval_json for GetChannel(1) from a local gnodev (gno v1.8.1):
@@ -63,6 +66,39 @@ func TestLookupNetwork(t *testing.T) {
 	}
 	if _, err := LookupNetwork("mainnet"); err == nil {
 		t.Fatal("unknown network accepted")
+	}
+}
+
+// A refusal before the transaction ran (no fee) is told apart from a failure
+// while it ran (fee charged); both still match ErrTxFailed.
+func TestTxError(t *testing.T) {
+	boom := errors.New("boom")
+	failed := abci.ResponseBase{Error: abci.StringError("out of gas")}
+	checkErr := txError(&ctypes.ResultBroadcastTxCommit{CheckTx: abci.ResponseCheckTx{ResponseBase: failed}}, boom)
+	if !errors.Is(checkErr, ErrTxFailed) || !errors.Is(checkErr, ErrTxRejected) {
+		t.Fatalf("check refusal: %v", checkErr)
+	}
+	deliverErr := txError(&ctypes.ResultBroadcastTxCommit{DeliverTx: abci.ResponseDeliverTx{ResponseBase: failed}}, boom)
+	if !errors.Is(deliverErr, ErrTxFailed) || errors.Is(deliverErr, ErrTxRejected) {
+		t.Fatalf("deliver failure: %v", deliverErr)
+	}
+	if err := txError(nil, boom); err != boom { //nolint:errorlint // the very same error, unwrapped
+		t.Fatalf("no answer: %v", err)
+	}
+	if err := txError(&ctypes.ResultBroadcastTxCommit{}, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// onyx-1 opens, settles and closes with its own gas, without flags.
+func TestOnyxHasGas(t *testing.T) {
+	n, err := LookupNetwork("onyx-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.OpenGasWanted <= 0 || n.OpenGasFee == "" || n.SettleGasWanted <= 0 || n.SettleGasFee == "" ||
+		n.CloseGasWanted <= 0 || n.CloseGasFee == "" {
+		t.Fatalf("onyx-1 gas not set: %+v", n)
 	}
 }
 
