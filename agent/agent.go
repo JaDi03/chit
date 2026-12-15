@@ -229,9 +229,10 @@ func (a *Agent) PayUpTo(ctx context.Context, req *http.Request, limit int64) (*h
 	}
 	pay := Payment{Price: price, Receivers: offer.Extra.Splits}
 
-	// One call adds at most one price: a receipt already signed may be sent
-	// again (the API holds it either way), but only one new one is signed.
-	// Another channel is tried only while no new receipt went out.
+	// One call adds at most one price to what the API can collect: a receipt
+	// already signed may be sent again, and a new one goes on top of a
+	// receipt the API already had (see paid). Another channel is tried only
+	// while no new receipt went out.
 	for range 3 {
 		row, err := a.channelFor(ctx, offer, price)
 		if err != nil {
@@ -253,8 +254,8 @@ func (a *Agent) PayUpTo(ctx context.Context, req *http.Request, limit int64) (*h
 			if sent.fresh {
 				return nil, pay, refused
 			}
-			// the API says it holds the receipt sent again: the next one goes
-			// on top of it
+			// the API refused the receipt sent again as too low: the next one
+			// goes on top of it, and closing still pays only what was served
 			if err := a.store.consume(ctx, row.Key, sent.total); err != nil {
 				return nil, pay, err
 			}
@@ -391,7 +392,7 @@ func (a *Agent) channelFor(ctx context.Context, offer x402.Requirements, price i
 	until := a.cfg.Now().Add(time.Duration(minLife)*time.Second + lifeSlack).Unix()
 	usable := func(r Row) bool {
 		return r.State == StateOpen && r.Splits == offer.Extra.Splits && r.ExpiresAt > until &&
-			max(r.Signed, r.Acked+price) <= r.Deposit
+			max(r.Signed, r.next()+price) <= r.Deposit
 	}
 	for _, r := range rows {
 		if usable(r) {
@@ -484,9 +485,10 @@ func (a *Agent) paid(ctx context.Context, req *http.Request, row Row, offer x402
 	m.Lock()
 	defer m.Unlock()
 
-	total, sig, fresh, err := a.store.sign(ctx, row.Key, price, func(seed []byte, total int64) ([]byte, error) {
+	signFn := func(seed []byte, total int64) ([]byte, error) {
 		return receipt.Sign(ed25519.NewKeyFromSeed(seed), a.cfg.Network.ChainID, a.cfg.Network.Realm, row.ChannelID, total)
-	})
+	}
+	total, sig, fresh, err := a.store.sign(ctx, row.Key, price, signFn)
 	if errors.Is(err, errChannelFull) {
 		if err := a.store.setState(ctx, row.Key, StateEnded, StateClosing, StateClosed, StateReclaimed); err != nil {
 			return nil, "", sentReceipt{}, err
@@ -500,6 +502,51 @@ func (a *Agent) paid(ctx context.Context, req *http.Request, row Row, offer x402
 		return nil, "", sentReceipt{}, err
 	}
 	sent := sentReceipt{total: total, fresh: fresh}
+	resp, reason, err := a.exchange(ctx, req, row, offer, total, sig)
+	if err != nil || reason != x402.ReasonTotalTooLow || !fresh {
+		return resp, reason, sent, err
+	}
+	// The API refused a new receipt as too low: it holds more than the agent
+	// heard back about. It can only be a receipt it already received, so
+	// each one it may hold is tried, lowest first, with price on top, on this
+	// channel only: one call never adds more than one price.
+	bases, err := a.store.maybeHeld(ctx, row.Key, total)
+	if err != nil {
+		return nil, reason, sent, err
+	}
+	if err := a.store.markMaybeHeld(ctx, row.Key, total); err != nil {
+		return nil, reason, sent, err
+	}
+	for _, base := range bases {
+		total, sig, err := a.store.signOn(ctx, row.Key, base, price, signFn)
+		if errors.Is(err, errChannelFull) {
+			// the next call opens another channel
+			if err := a.store.setState(ctx, row.Key, StateEnded, StateClosing, StateClosed, StateReclaimed); err != nil {
+				return nil, reason, sent, err
+			}
+			return nil, reason, sent, nil
+		}
+		if errors.Is(err, errNotOpen) {
+			return nil, reason, sent, nil
+		}
+		if err != nil {
+			return nil, reason, sent, err
+		}
+		sent.total = total
+		resp, reason, err = a.exchange(ctx, req, row, offer, total, sig)
+		if err != nil || reason != x402.ReasonTotalTooLow {
+			return resp, reason, sent, err
+		}
+		if err := a.store.markMaybeHeld(ctx, row.Key, total); err != nil {
+			return nil, reason, sent, err
+		}
+	}
+	return nil, reason, sent, nil
+}
+
+// exchange sends req paid with the receipt for total and returns the API's
+// answer, or the refusal reason of a 402 the agent may act on.
+func (a *Agent) exchange(ctx context.Context, req *http.Request, row Row, offer x402.Requirements, total int64, sig []byte) (*http.Response, string, error) {
 	header, err := x402.Encode(x402.PaymentPayload{
 		X402Version: x402.Version,
 		Accepted:    offer,
@@ -510,21 +557,25 @@ func (a *Agent) paid(ctx context.Context, req *http.Request, row Row, offer x402
 		},
 	})
 	if err != nil {
-		return nil, "", sent, err
+		return nil, "", err
 	}
 
 	for try := 1; ; try++ {
 		resp, err := a.send(ctx, req, header)
 		if err != nil {
-			// unknown outcome: the same receipt goes with the next call
-			return nil, "", sent, err
+			// unknown outcome: the API may hold the receipt, and the same one
+			// goes with the next call
+			if merr := a.store.markMaybeHeld(ctx, row.Key, total); merr != nil {
+				a.cfg.Logger.Error("chit: recording an unanswered receipt failed", "channel", row.ChannelID, "err", merr)
+			}
+			return nil, "", err
 		}
 		if resp.StatusCode == http.StatusConflict && try < busyTries {
 			wait := retryAfter(resp)
 			drain(resp)
 			select {
 			case <-ctx.Done():
-				return nil, "", sent, ctx.Err()
+				return nil, "", ctx.Err()
 			case <-time.After(wait):
 			}
 			continue
@@ -533,16 +584,16 @@ func (a *Agent) paid(ctx context.Context, req *http.Request, row Row, offer x402
 			if err := a.store.ack(ctx, row.Key, total, sig); err != nil {
 				a.cfg.Logger.Error("chit: recording a served receipt failed", "channel", row.ChannelID, "err", err)
 			}
-			return resp, "", sent, nil
+			return resp, "", nil
 		}
 		if resp.StatusCode == http.StatusPaymentRequired {
 			if reason := refusal(resp); reason != "" {
 				drain(resp)
-				return nil, reason, sent, nil
+				return nil, reason, nil
 			}
 		}
 		// any other failure is not charged; the caller sees the API's answer
-		return resp, "", sent, nil
+		return resp, "", nil
 	}
 }
 

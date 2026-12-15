@@ -133,8 +133,14 @@ A few rules keep the owner's money safe:
   answer, or one that failed with 400 or more, sends the same receipt next time, and the API
   charges it once.
 - One call adds at most one price to what the API can collect. When the API refuses a receipt
-  it already holds, the next receipt goes on top of it; any other refusal comes back to you as
-  a `RefusedError`.
+  sent again as too low, the next receipt goes on top of it. When it refuses a new receipt as
+  too low, it may hold an earlier receipt the agent sent and never heard back about (for
+  example before a dearer call): the agent tries the price on top of up to 3 such receipts,
+  lowest first, on the same channel only. If none fits, the call is refused, and a channel too
+  full for it is set aside so the next call opens another. Closing a channel pays only the
+  highest receipt the API served; if the API holds a higher one, it can still settle it
+  before the channel's settle deadline. Any other refusal comes back to you as a
+  `RefusedError`.
 - The API saying a channel ended is checked on chain: the agent leaves a channel only when the
   realm shows it closed, expired or used up. A channel still being opened is looked up by its
   transaction before another is opened, and it counts toward `MaxChannels` until it is found,
@@ -159,7 +165,7 @@ In PowerShell, set the password with `$env:CHIT_KEY_PASSWORD = "..."`. The defau
 `-network gnoland-1` and `-db agent.db`.
 
 `close` stops the agent signing on that channel, then closes it on chain with the latest
-receipt the API served or said it holds. The rest of a channel returns to the owner 24 hours
+receipt the API served. The rest of a channel returns to the owner 24 hours
 after it ends (its close or its expiry), with `reclaim` or with `ReclaimDue` running about once
 an hour in the agent's process. Gas for `onyx-1` and `gnoland-1` is not measured yet: set
 `OpenGasWanted`, `OpenGasFee`, `CloseGasWanted` and `CloseGasFee` on the `chain.Network` there,
