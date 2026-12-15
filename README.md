@@ -1,7 +1,9 @@
 # Chit
 
-Pay-per-call channels for AI agents on Gno.land. An agent signs a receipt for each API call
-off-chain, and the provider collects all of them in a single on-chain transaction.
+Pay-per-call channels for AI agents on Gno.land. An agent can pay an API hundreds of times
+off-chain, and the chain sees only two transactions: one to open the channel and one to collect.
+That one collect is atomic and can split the money between up to four receivers, so an author,
+a host and a data provider all get paid in the same transaction, or none of them does.
 
 Status: built for the Gnome Tavern hackathon. The package and the realm run on the `onyx-1`
 testnet; `gnoland-1` (mainnet) is not deployed yet.
