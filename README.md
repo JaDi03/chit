@@ -14,6 +14,36 @@ wallet until a channel opens, and after that only the realm holds it. Chit speak
 HTTP 402 protocol (`x402` v2) with its own payment scheme,
 [`chit`](docs/scheme-chit.md).
 
+Try it without a wallet: the [live demo](https://chit.wipdev.xyz) opens real channels on
+`onyx-1` against two example APIs, pays them off-chain and closes them.
+
+## What makes Chit different
+
+- **One transaction for hundreds of calls.** Each receipt carries the running total, so the
+  API settles only the latest one and the realm pays what it adds above the settled amount
+  (`Payable` in [gno/p/chit/v1/amount.gno](gno/p/chit/v1/amount.gno)).
+- **Up to four receivers, paid in the same transaction.** A channel fixes its receivers and
+  their shares when it opens (`MaxReceivers` in
+  [gno/p/chit/v1/split.gno](gno/p/chit/v1/split.gno)), and one `Settle` pays all of them at
+  once, or none if it fails (`payReceivers` in [gno/r/chit/v1/chit.gno](gno/r/chit/v1/chit.gno)).
+  On `onyx-1`, one close paid 17600 and 4400 ugnot to two receivers in transaction
+  [`0o1Azfu...`](https://gnoscan.io/transactions/details?txhash=0o1AzfuDsbqAsTPn2QX67UirX%2FFqBGfmePMSepTijKU%3D&chainId=onyx-1)
+  (Events tab).
+- **No vault and no operator.** The owner's coins stay in their own wallet until the agent opens
+  a channel; from then on only the realm holds them. Chit takes no fee: the realm sends the
+  whole amount to the receivers.
+- **The agent never holds the owner's key.** It pays with a session key that the chain limits
+  to a spending cap, an expiry and the Chit realm.
+- **An API starts charging with one line per route.** No contract to deploy and no sign-up:
+  `go get`, then `p.Protect(price, handler)` (`Protect` in
+  [provider/provider.go](provider/provider.go)).
+- **Three ways to pay.** From your own Go code (`agent` package), from the terminal
+  (`chit pay <url>`), or from a desktop chatbot over MCP (`chit mcp`), all with the same
+  session and limits ([cmd/chit](cmd/chit)).
+- **A receipt is only good where it was signed.** The signed bytes include the network and the
+  realm, so a receipt for `onyx-1` pays nothing on `gnoland-1` (`EncodeReceipt` in
+  [gno/p/chit/v1/receipt.gno](gno/p/chit/v1/receipt.gno)).
+
 ## How it works
 
 <picture>
