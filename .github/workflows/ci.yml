@@ -30,7 +30,7 @@ jobs:
   gno:
     runs-on: ubuntu-latest
     env:
-      GNO_VERSION: v1.8.1
+      GNO_VERSION: v1.9.0
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/checkout@v7.0.1

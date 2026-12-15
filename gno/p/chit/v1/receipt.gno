@@ -6,7 +6,7 @@
 //
 //	"CHIT_V1/receipt"
 //	u16 big-endian len(chainID) || chainID
-//	u16 big-endian len(realm)   || realm
+//	u16 big-endian len(realmPath) || realmPath
 //	u64 big-endian channelID
 //	u64 big-endian cumulative (ugnot)
 //
@@ -47,41 +47,41 @@ var (
 )
 
 // EncodeReceipt returns the exact bytes an agent signs for a receipt.
-func EncodeReceipt(chainID, realm string, channelID uint64, cumulative int64) ([]byte, error) {
+func EncodeReceipt(chainID, realmPath string, channelID uint64, cumulative int64) ([]byte, error) {
 	if chainID == "" {
 		return nil, ErrEmptyChainID
 	}
-	if realm == "" {
+	if realmPath == "" {
 		return nil, ErrEmptyRealm
 	}
-	if len(chainID) > maxFieldLen || len(realm) > maxFieldLen {
+	if len(chainID) > maxFieldLen || len(realmPath) > maxFieldLen {
 		return nil, ErrFieldTooLong
 	}
 	if cumulative < 0 {
 		return nil, ErrNegativeAmount
 	}
 
-	msg := make([]byte, 0, len(ReceiptDomain)+2+len(chainID)+2+len(realm)+8+8)
+	msg := make([]byte, 0, len(ReceiptDomain)+2+len(chainID)+2+len(realmPath)+8+8)
 	msg = append(msg, ReceiptDomain...)
 	msg = binary.BigEndian.AppendUint16(msg, uint16(len(chainID)))
 	msg = append(msg, chainID...)
-	msg = binary.BigEndian.AppendUint16(msg, uint16(len(realm)))
-	msg = append(msg, realm...)
+	msg = binary.BigEndian.AppendUint16(msg, uint16(len(realmPath)))
+	msg = append(msg, realmPath...)
 	msg = binary.BigEndian.AppendUint64(msg, channelID)
 	msg = binary.BigEndian.AppendUint64(msg, uint64(cumulative))
 	return msg, nil
 }
 
 // VerifyReceipt checks that sig is the channel key's signature over the
-// receipt for channelID and cumulative, on chainID and settled by realm.
-func VerifyReceipt(pubKey []byte, chainID, realm string, channelID uint64, cumulative int64, sig []byte) error {
+// receipt for channelID and cumulative, on chainID and settled by realmPath.
+func VerifyReceipt(pubKey []byte, chainID, realmPath string, channelID uint64, cumulative int64, sig []byte) error {
 	if err := ValidatePubKey(pubKey); err != nil {
 		return err
 	}
 	if len(sig) != SignatureSize {
 		return ErrBadSignature
 	}
-	msg, err := EncodeReceipt(chainID, realm, channelID, cumulative)
+	msg, err := EncodeReceipt(chainID, realmPath, channelID, cumulative)
 	if err != nil {
 		return err
 	}

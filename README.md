@@ -218,10 +218,10 @@ agent holds the file. `channels`, `close` and `reclaim` still work.
 - Go 1.26 or newer (`go.mod`), at its latest patch release: `govulncheck` flags the standard
   library of older patches
 - golangci-lint v2.16.0 (https://golangci-lint.run/welcome/install/)
-- gno v1.8.1, built from source (needs git and make; on Linux or macOS, see Verify):
+- gno v1.9.0, built from source (needs git and make; on Linux or macOS, see Verify):
 
   ```sh
-  git clone --depth 1 --branch v1.8.1 https://github.com/gnolang/gno.git gno-src
+  git clone --depth 1 --branch v1.9.0 https://github.com/gnolang/gno.git gno-src
   make -C gno-src/gnovm install
   gno version
   ```
@@ -259,7 +259,7 @@ session, and closes the channel with it.
 
 The Gno tests take a few seconds. The first run downloads the realm's dependencies
 (`gno.land/p/nt/avl/v0` and the test helpers) from the `gnoland-1` RPC into the gno module
-cache. On Windows, gno v1.8.1 fails that download with `bad pkg path`; run the Gno step on
+cache. On Windows, gno v1.9.0 fails that download with `bad pkg path`; run the Gno step on
 Linux or macOS (CI runs it on Linux).
 
 ## License
