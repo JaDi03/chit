@@ -3,7 +3,23 @@
 Pay-per-call channels for AI agents on Gno.land. An agent signs a receipt for each API call
 off-chain, and the provider collects all of them in a single on-chain transaction.
 
-Status: under construction for the Gnome Tavern hackathon. Nothing here is deployed yet.
+Status: built for the Gnome Tavern hackathon. The package and the realm run on the `onyx-1`
+testnet; `gnoland-1` (mainnet) is not deployed yet.
+
+## Deployments
+
+On `onyx-1` (Gno v1.9.0-rc.2), deployed from the code in this repository and enabled by the
+network's package checker on 2026-12-15:
+
+- Realm: [`gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1`](https://onyx.testnets.gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1),
+  uploaded at block 1871648 in transaction
+  [`132062766E966102C084C4C72F7B40630FDD9B3F262401D731196CFB9496C186`](https://gnoscan.io/transactions/details?txhash=EyBidm6WYQLAhMTHL3tAYw%2Fdmz8mJAHXMRls%2B5SWwYY%3D&chainId=onyx-1).
+- Package: [`gno.land/p/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1`](https://onyx.testnets.gno.land/p/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1),
+  uploaded at block 1871601 in transaction
+  [`E6D020399A7664324CE669DE0110B724D02A633CE828190B91B2798F928278DC`](https://gnoscan.io/transactions/details?txhash=5tAgOZp2ZDJM5mneARC3JNAqYzzoKBkLkbJ5j5KCeNw%3D&chainId=onyx-1).
+
+Each page links to the source that runs on chain, and GnoScan lists the files each
+transaction uploaded. `chain/networks.json` already points `onyx-1` at this realm.
 
 ## Layout
 
