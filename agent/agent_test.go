@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/ed25519"
+	"database/sql"
 	"errors"
 	"io"
 	"log/slog"
@@ -492,6 +494,201 @@ func TestLostAnswerResendsTheSameReceipt(t *testing.T) {
 	}
 }
 
+// loseAnswer makes one paid call whose answer never reaches the agent: the
+// provider serves it and keeps the receipt, and the connection is cut. Go's
+// client may send the GET again by itself; either way the call fails.
+func (e *env) loseAnswer() {
+	e.t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(x402.HeaderSignature) == "" {
+			e.srv.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		e.srv.Config.Handler.ServeHTTP(httptest.NewRecorder(), r)
+		hj, _ := w.(http.Hijacker)
+		c, _, _ := hj.Hijack()
+		_ = c.Close()
+	}))
+	defer srv.Close()
+	if _, err := e.get(srv.URL); err == nil {
+		e.t.Fatal("the lost answer looked like success")
+	}
+}
+
+// dearRoute is another route of e's provider, at the given price.
+func (e *env) dearRoute(p int64) *httptest.Server {
+	e.t.Helper()
+	srv := httptest.NewServer(e.prov.Protect(p, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+	e.t.Cleanup(srv.Close)
+	return srv
+}
+
+// A dearer route of the same API after an answer was lost: the API holds
+// the receipt the agent never heard back about, and the call is paid on top
+// of it, one price.
+func TestDearerCallAfterALostAnswer(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	if r := e.rows()[0]; r.Signed != 2*price || r.Acked != price {
+		t.Fatalf("before: %+v", r)
+	}
+	dear := httptest.NewServer(e.prov.Protect(2*price, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})))
+	defer dear.Close()
+	e.mustPayAt(dear.URL, http.StatusOK)
+	if r := e.rows()[0]; r.Acked != 4*price || r.Signed != 4*price {
+		t.Fatalf("after: acked %d signed %d, want %d", r.Acked, r.Signed, 4*price)
+	}
+	e.mustPay(http.StatusOK)
+	if r := e.rows()[0]; r.Acked != 5*price {
+		t.Fatalf("next call: acked %d", r.Acked)
+	}
+}
+
+// An API that refuses every receipt still gets at most one price per call,
+// whatever the price of the route.
+func TestDearerRefusalAddsOnePriceAtMost(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	dear := e.dearRoute(2 * price)
+	refuse := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(x402.HeaderSignature) == "" {
+			dear.Config.Handler.ServeHTTP(w, r)
+			return
+		}
+		h, _ := x402.Encode(x402.PaymentRequired{X402Version: x402.Version, Error: x402.ReasonTotalTooLow})
+		w.Header().Set(x402.HeaderRequired, h)
+		w.WriteHeader(http.StatusPaymentRequired)
+	}))
+	defer refuse.Close()
+	for range 3 {
+		before := e.signedTotal()
+		if _, err := e.get(refuse.URL); !errors.Is(err, ErrPaymentRefused) {
+			t.Fatalf("not refused: %v", err)
+		}
+		if got := e.signedTotal() - before; got > 2*price {
+			t.Fatalf("one call signed %d more, above its price %d", got, 2*price)
+		}
+	}
+}
+
+// A dearer call that does not fit on top of what the API holds ends the
+// channel instead of moving to another one: the call is refused, adds less
+// than its price, and the next call opens a new channel.
+func TestDearerCallStaysOnItsChannel(t *testing.T) {
+	e := newEnv(t)
+	for range 7 {
+		e.mustPay(http.StatusOK)
+	}
+	e.loseAnswer()
+	before := e.signedTotal()
+	if _, err := e.get(e.dearRoute(3 * price).URL); !errors.Is(err, ErrPaymentRefused) {
+		t.Fatalf("not refused: %v", err)
+	}
+	if got := e.signedTotal() - before; got > 3*price {
+		t.Fatalf("one call signed %d more, above its price %d", got, 3*price)
+	}
+	if n := e.chain.opens.Load(); n != 1 {
+		t.Fatalf("%d channels opened during the call", n)
+	}
+	if r := e.rows()[0]; r.State != StateEnded {
+		t.Fatalf("state %s, want %s", r.State, StateEnded)
+	}
+	e.mustPayAt(e.dearRoute(3*price).URL, http.StatusOK)
+}
+
+// chit close while a dearer call is refused: nothing more is signed on the
+// closing channel and no other channel takes the call.
+func TestCloseDuringADearerCall(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	key := e.rows()[0].Key
+	before := e.signedTotal()
+	dear := e.prov.Protect(2*price, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(x402.HeaderSignature) != "" && n.Add(1) == 1 {
+			_ = e.store.setState(context.Background(), key, StateClosing)
+		}
+		dear.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	if _, err := e.get(srv.URL); !errors.Is(err, ErrPaymentRefused) {
+		t.Fatalf("not refused: %v", err)
+	}
+	if got := e.signedTotal() - before; got > 2*price {
+		t.Fatalf("one call signed %d more, above its price %d", got, 2*price)
+	}
+	if n := e.chain.opens.Load(); n != 1 {
+		t.Fatalf("%d channels opened", n)
+	}
+}
+
+// The owner's close pays only what the API confirmed, even after receipts
+// that never reached it and a refused dearer call.
+func TestCloseNeverPaysWhatTheAPIDidNotHold(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	row := e.rows()[0]
+	// a dearer receipt signed whose request never left
+	if _, _, _, err := e.store.sign(context.Background(), row.Key, 3*price, func(seed []byte, total int64) ([]byte, error) {
+		return receipt.Sign(ed25519.NewKeyFromSeed(seed), testChain, testRealm, row.ChannelID, total)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dear := e.prov.Protect(4*price, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	var n atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(x402.HeaderSignature) != "" && n.Add(1) > 1 {
+			hj, _ := w.(http.Hijacker)
+			c, _, _ := hj.Hijack()
+			_ = c.Close()
+			return
+		}
+		dear.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	_, _ = e.get(srv.URL)
+	if _, err := e.owner.CloseChannel(context.Background(), row.ChannelID); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.chain.closes) != 1 || e.chain.closes[0] > 2*price {
+		t.Fatalf("close paid %v; the API confirmed %d", e.chain.closes, 2*price)
+	}
+}
+
+// Dearer calls at once after a lost answer: each served call pays exactly
+// one price on top of what the API holds.
+func TestConcurrentDearerCalls(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	dear := e.dearRoute(2 * price)
+	const calls = 4
+	var wg sync.WaitGroup
+	var served atomic.Int32
+	for range calls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if status, err := e.get(dear.URL); err == nil && status == http.StatusOK {
+				served.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	var acked int64
+	for _, r := range e.rows() {
+		acked += r.Acked
+	}
+	if want := 2*price + int64(served.Load())*2*price; acked != want || served.Load() != calls {
+		t.Fatalf("served %d of %d, acked %d, want %d", served.Load(), calls, acked, want)
+	}
+}
+
 func (e *env) mustPayAt(url string, want int) {
 	e.t.Helper()
 	status, err := e.get(url)
@@ -955,5 +1152,193 @@ func TestSignedReceiptSurvivesARestart(t *testing.T) {
 	rows, _ := s.Rows(context.Background(), testChain, testRealm)
 	if len(rows) != 1 || rows[0].Signed != 2*price || rows[0].Acked != price || len(rows[0].SignedSig) != 64 {
 		t.Fatalf("after restart: %+v", rows)
+	}
+}
+
+// servedTop records the highest total an API route served.
+type servedTop struct {
+	mu  sync.Mutex
+	top int64
+}
+
+func (s *servedTop) set(v int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.top = max(s.top, v)
+}
+
+// cutRoute is a route of e's provider at price p; when cut, a paid answer it
+// served never reaches the agent.
+func (e *env) cutRoute(p int64, served *servedTop, cut bool) *httptest.Server {
+	e.t.Helper()
+	h := e.prov.Protect(p, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		var pp x402.PaymentPayload
+		if x402.Decode(r.Header.Get(x402.HeaderSignature), &pp) == nil {
+			c, _ := strconv.ParseInt(pp.Payload.Cumulative, 10, 64)
+			served.set(c)
+		}
+	}))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(x402.HeaderSignature) == "" || !cut {
+			h.ServeHTTP(w, r)
+			return
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code < http.StatusBadRequest {
+			hj, _ := w.(http.Hijacker)
+			c, _, _ := hj.Hijack()
+			_ = c.Close()
+			return
+		}
+		for k, v := range rec.Header() {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	}))
+	e.t.Cleanup(srv.Close)
+	return srv
+}
+
+// A receipt sent again and refused as too low is not one the API served:
+// after lost answers of growing prices, closing pays no more than the API
+// served on the channel.
+func TestCloseNeverPaysARefusedResend(t *testing.T) {
+	e := newEnv(t)
+	e.agent.cfg.MaxPrice = 5000
+	e.agent.cfg.ChannelDeposit = 1600
+	served := &servedTop{}
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	served.set(2 * price)
+	_, _ = e.get(e.cutRoute(200, served, true).URL)
+	_, _ = e.get(e.cutRoute(400, served, true).URL)
+	_, _ = e.get(e.cutRoute(800, served, false).URL)
+	_, _ = e.get(e.cutRoute(500, served, false).URL)
+	first := e.rows()[0]
+	if _, err := e.owner.CloseChannel(context.Background(), first.ChannelID); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.chain.closes) != 1 || e.chain.closes[0] > served.top {
+		t.Fatalf("close paid %v; the API served at most %d on the channel", e.chain.closes, served.top)
+	}
+}
+
+// toOldSchema turns e's agent.db into one written before the base column and
+// the maybe_held table were filled, and opens it again.
+func (e *env) toOldSchema() {
+	e.t.Helper()
+	_ = e.agent.Close()
+	_ = e.store.Close()
+	db, err := sql.Open("sqlite", e.dbPath)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('channels') WHERE name = 'base'`).Scan(&n); err != nil {
+		e.t.Fatal(err)
+	}
+	if n == 1 {
+		if _, err := db.Exec(`ALTER TABLE channels DROP COLUMN base`); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	if _, err := db.Exec(`DELETE FROM maybe_held`); err != nil {
+		e.t.Fatal(err)
+	}
+	_ = db.Close()
+}
+
+func (e *env) reopen() {
+	e.t.Helper()
+	var err error
+	if e.store, err = OpenStore(e.dbPath); err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = e.store.Close() })
+	if e.agent, err = New(e.agent.cfg, e.store, e.chain, e.dbPath); err != nil {
+		e.t.Fatal(err)
+	}
+	e.t.Cleanup(func() { _ = e.agent.Close() })
+	e.owner.Store = e.store
+}
+
+// An agent.db from before the base column, with an answer lost: the dearer
+// call is paid at the first try on top of the lost receipt, and closing pays
+// what the API served.
+func TestOldAgentDBKeepsTheLostReceipt(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	e.toOldSchema()
+	e.reopen()
+	served := &servedTop{}
+	if status, err := e.get(e.cutRoute(3*price, served, false).URL); err != nil || status != http.StatusOK {
+		t.Fatalf("dearer call: %d %v", status, err)
+	}
+	if served.top != 5*price {
+		t.Fatalf("the API served %d, want %d", served.top, 5*price)
+	}
+	if _, err := e.owner.CloseChannel(context.Background(), e.rows()[0].ChannelID); err != nil {
+		t.Fatal(err)
+	}
+	if len(e.chain.closes) != 1 || e.chain.closes[0] != 5*price {
+		t.Fatalf("close paid %v, want %d", e.chain.closes, 5*price)
+	}
+}
+
+// Two processes opening an old agent.db at once bring it up to date once.
+func TestOldAgentDBIsMigratedOnce(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	e.toOldSchema()
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Go(func() {
+			s, err := OpenStore(e.dbPath)
+			if err == nil {
+				err = s.Close()
+			}
+			errs[i] = err
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.reopen()
+	var cols, held int
+	if err := e.store.db.QueryRow(`SELECT count(*) FROM pragma_table_info('channels') WHERE name = 'base'`).Scan(&cols); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.db.QueryRow(`SELECT count(*) FROM maybe_held WHERE total = ?`, 2*price).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+	if cols != 1 || held != 1 {
+		t.Fatalf("base columns %d, lost receipts recorded %d", cols, held)
+	}
+}
+
+// A reclaimed channel keeps no receipt the API may hold.
+func TestReclaimForgetsMaybeHeld(t *testing.T) {
+	e := newEnv(t)
+	e.mustPay(http.StatusOK)
+	e.loseAnswer()
+	r := e.rows()[0]
+	e.owner.Now = func() time.Time { return time.Unix(receipt.Deadline(r.ExpiresAt, 0), 0) }
+	if res, err := e.owner.ReclaimDue(context.Background()); err != nil || len(res) != 1 || res[0].Err != nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+	var n int
+	if err := e.store.db.QueryRow(`SELECT count(*) FROM maybe_held WHERE key = ?`, r.Key).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("%d receipts kept for a reclaimed channel", n)
 	}
 }
