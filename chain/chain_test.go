@@ -66,6 +66,18 @@ func TestLookupNetwork(t *testing.T) {
 	}
 }
 
+// onyx-1 opens, settles and closes with its own gas, without flags.
+func TestOnyxHasGas(t *testing.T) {
+	n, err := LookupNetwork("onyx-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.OpenGasWanted <= 0 || n.OpenGasFee == "" || n.SettleGasWanted <= 0 || n.SettleGasFee == "" ||
+		n.CloseGasWanted <= 0 || n.CloseGasFee == "" {
+		t.Fatalf("onyx-1 gas not set: %+v", n)
+	}
+}
+
 func TestParseOpenResult(t *testing.T) {
 	cases := map[string]uint64{"(7 uint64)": 7, "(7 uint64)\n": 7, "(12345 uint64)": 12345}
 	for in, want := range cases {

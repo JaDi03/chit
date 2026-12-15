@@ -21,7 +21,7 @@ func TestChannelsListsAnEmptyFile(t *testing.T) {
 	}
 }
 
-// The networks with no measured gas can still close and reclaim with flags.
+// The close gas flags override each network's own.
 func TestCloseGasFlags(t *testing.T) {
 	for _, name := range []string{"onyx-1", "gnoland-1"} {
 		net, err := chain.LookupNetwork(name)
