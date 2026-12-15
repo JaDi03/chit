@@ -84,7 +84,7 @@ Pay for an API: the owner creates the agent's session once (command in
 
 ```sh
 go install github.com/JaDi03/chit/cmd/chit@latest
-chit -key agent-session -owner g1... -max-price 1000 -deposit 100000 pay https://api.example.com/weather
+chit -network onyx-1 -key agent-session -owner g1... -max-price 1000 -deposit 100000 pay https://api.example.com/weather
 ```
 
 or gives a chatbot on their computer the same payments over MCP:
@@ -92,7 +92,7 @@ or gives a chatbot on their computer the same payments over MCP:
 ```json
 {
   "command": "chit",
-  "args": ["-key", "agent-session", "-owner", "g1...", "-max-price", "1000", "-deposit", "100000", "mcp"],
+  "args": ["-network", "onyx-1", "-key", "agent-session", "-owner", "g1...", "-max-price", "1000", "-deposit", "100000", "mcp"],
   "env": { "CHIT_KEY_PASSWORD": "..." }
 }
 ```

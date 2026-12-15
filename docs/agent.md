@@ -13,7 +13,7 @@ gnokey list    # copy the gpub1... public key of agent-session
 gnokey maketx session create -pubkey <gpub1...> -expires-at 30d \
   -allow-paths vm/exec:gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1 \
   -spend-limit 50000000ugnot -gas-fee 1000000ugnot -gas-wanted 3000000 \
-  -broadcast -chainid gnoland-1 -remote https://rpc.gno.land:443 owner
+  -broadcast -chainid onyx-1 -remote https://rpc.onyx.testnets.gno.land:443 owner
 ```
 
 The cap covers channel deposits, the gas of each transaction and the storage each channel
@@ -71,9 +71,9 @@ runs:
 ```sh
 go install github.com/JaDi03/chit/cmd/chit@latest
 export CHIT_KEY_PASSWORD=...   # the agent-session key's password
-chit -key agent-session -owner g1... channels
-chit -key agent-session -owner g1... close 12
-chit -key agent-session -owner g1... reclaim
+chit -network onyx-1 -key agent-session -owner g1... channels
+chit -network onyx-1 -key agent-session -owner g1... close 12
+chit -network onyx-1 -key agent-session -owner g1... reclaim
 ```
 
 In PowerShell, set the password with `$env:CHIT_KEY_PASSWORD = "..."`. The defaults are
@@ -101,7 +101,7 @@ required, and `-max-channels` defaults to 10. On networks without measured gas, 
 `-open-gas-wanted` and `-open-gas-fee` for opening channels.
 
 ```sh
-chit -key agent-session -owner g1... -max-price 1000 -deposit 100000 pay https://api.example.com/weather
+chit -network onyx-1 -key agent-session -owner g1... -max-price 1000 -deposit 100000 pay https://api.example.com/weather
 ```
 
 The API's answer goes to standard output, so it can be piped. What the call paid, to whom and
@@ -114,7 +114,7 @@ password in its environment:
 ```json
 {
   "command": "chit",
-  "args": ["-key", "agent-session", "-owner", "g1...", "-max-price", "1000", "-deposit", "100000", "mcp"],
+  "args": ["-network", "onyx-1", "-key", "agent-session", "-owner", "g1...", "-max-price", "1000", "-deposit", "100000", "mcp"],
   "env": { "CHIT_KEY_PASSWORD": "..." }
 }
 ```
