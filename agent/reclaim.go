@@ -39,6 +39,10 @@ func (o *Owner) logger() *slog.Logger {
 // ErrNotClosable means the channel is not one the agent can still close.
 var ErrNotClosable = errors.New("agent: channel is not open")
 
+// ErrReclaimWait means the chain refused this channel's last Reclaim less
+// than 24 hours ago; it is not sent again before then.
+var ErrReclaimWait = errors.New("agent: the last reclaim of this channel failed on chain")
+
 // CloseChannel stops the agent signing on channel id, then sends Close with
 // the latest receipt its API served, so the provider is paid for every call
 // it answered and for nothing more.
@@ -134,6 +138,11 @@ func (o *Owner) ReclaimDue(ctx context.Context) ([]ReclaimResult, error) {
 			out = append(out, ReclaimResult{ChannelID: r.ChannelID, Err: err})
 			continue
 		}
+		if retry := r.ReclaimFailedAt + int64(failedTxHold/time.Second); r.ReclaimFailedAt != 0 && now < retry {
+			out = append(out, ReclaimResult{ChannelID: r.ChannelID,
+				Err: fmt.Errorf("%w; next try after %s", ErrReclaimWait, time.Unix(retry, 0).UTC().Format(time.RFC3339))})
+			continue
+		}
 		_ = o.Store.setState(ctx, r.Key, StateClosed, StateReclaimed)
 		total, sig := latest(r, ch)
 		tx, err := o.Chain.Reclaim(r.ChannelID, total, sig)
@@ -142,6 +151,9 @@ func (o *Owner) ReclaimDue(ctx context.Context) ([]ReclaimResult, error) {
 			_ = o.Store.setState(ctx, r.Key, StateReclaimed)
 			o.logger().Info("chit: channel reclaimed", "channel", r.ChannelID, "paid", total, "tx", tx)
 		} else {
+			if errors.Is(err, chain.ErrTxFailed) && !errors.Is(err, chain.ErrTxRejected) {
+				_ = o.Store.setReclaimFailed(ctx, r.Key, now)
+			}
 			o.logger().Error("chit: reclaim failed", "channel", r.ChannelID, "err", err)
 		}
 		out = append(out, res)
@@ -182,7 +194,7 @@ func resolveOpening(ctx context.Context, s *Store, c Chain, r Row, now int64) (R
 	case errors.Is(err, chain.ErrTxNotFound):
 		// from here the realm refuses its expiry, so it can never land
 		if now >= r.ExpiresAt-int64((realmMinLife-clockMargin)/time.Second) {
-			return s.failOpening(ctx, r.Key, r.OpenTx)
+			return s.dropOpening(ctx, r.Key, r.OpenTx)
 		}
 		return r, nil
 	}

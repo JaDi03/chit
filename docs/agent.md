@@ -83,9 +83,11 @@ In PowerShell, set the password with `$env:CHIT_KEY_PASSWORD = "..."`. The defau
 receipt the API served. The rest of a channel returns to the owner 24 hours
 after it ends (its close or its expiry), with `reclaim` or with `ReclaimDue` running about once
 an hour in the agent's process. `onyx-1` carries gas for opening and closing measured on that
-network with four receivers; `reclaim` uses the close gas and is not measured yet. A Reclaim the
-chain refuses is not sent again for 24 hours, and an opening it refuses holds its place in
-`-max-channels` for 24 hours, because the chain charges the fee of a refused transaction. Gas
+network with four receivers; `reclaim` uses the close gas and is not measured yet. The chain
+charges the fee of a transaction that runs and fails (out of gas, for example), so after one an
+opening holds its place in `-max-channels` and a `reclaim` is not sent again for 24 hours. A
+transaction the node refuses before running it (fee below the gas price, balance too low)
+costs nothing and can be sent again at once. Gas
 for `gnoland-1` is not measured yet: set `OpenGasWanted`, `OpenGasFee`, `CloseGasWanted` and
 `CloseGasFee` on the `chain.Network` there, and give `chit` the gas for `close` and `reclaim`
 with `-close-gas-wanted` and `-close-gas-fee`.

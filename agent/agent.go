@@ -74,6 +74,9 @@ const (
 	realmMinLife = 2 * time.Hour
 	// how far the local clock and the chain's may disagree
 	clockMargin = 10 * time.Minute
+	// a transaction that ran and failed still costs its fee: such an opening
+	// holds its place in MaxChannels, and such a Reclaim waits, this long
+	failedTxHold = 24 * time.Hour
 )
 
 var (
@@ -399,9 +402,15 @@ func (a *Agent) channelFor(ctx context.Context, offer x402.Requirements, price i
 			return r, nil
 		}
 	}
-	active := 0
+	active, failed := 0, 0
 	pending := false
+	now := a.cfg.Now().Unix()
 	for _, r := range rows {
+		if r.State == StateFailed && r.OpenTx != "" && now-r.OpenedAt < int64(failedTxHold/time.Second) {
+			active++
+			failed++
+			continue
+		}
 		if r.State == StateOpening {
 			found, err := resolveOpening(ctx, a.store, a.chain, r, a.cfg.Now().Unix())
 			if err != nil {
@@ -426,6 +435,10 @@ func (a *Agent) channelFor(ctx context.Context, offer x402.Requirements, price i
 		return Row{}, ErrOpenPending
 	}
 	if active >= a.cfg.MaxChannels {
+		if failed > 0 {
+			return Row{}, fmt.Errorf("%w (%d of them openings that failed on chain in the last 24 hours; check the open gas)",
+				ErrTooManyChannels, failed)
+		}
 		return Row{}, ErrTooManyChannels
 	}
 	return a.open(ctx, offer.Extra.Splits)
@@ -458,7 +471,11 @@ func (a *Agent) open(ctx context.Context, splits string) (Row, error) {
 		// a transaction that never left, or that the chain refused, opened
 		// nothing; any other error leaves it to OpenedChannel to find out
 		cur, gerr := a.store.get(ctx, r.Key)
-		if gerr == nil && (errors.Is(err, chain.ErrTxFailed) || cur.OpenTx == "") {
+		switch {
+		case gerr != nil:
+		case errors.Is(err, chain.ErrTxRejected):
+			_, _ = a.store.dropOpening(ctx, r.Key, cur.OpenTx)
+		case errors.Is(err, chain.ErrTxFailed) || cur.OpenTx == "":
 			_, _ = a.store.failOpening(ctx, r.Key, cur.OpenTx)
 		}
 		return Row{}, fmt.Errorf("agent: opening a channel: %w", err)
