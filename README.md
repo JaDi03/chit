@@ -1,12 +1,14 @@
 # Chit
 
-Pay-per-call channels for AI agents on Gno.land. An agent can pay an API hundreds of times
-off-chain, and the chain sees only two transactions: one to open the channel and one to collect.
-That one collect is atomic and can split the money between up to four receivers, so an author,
-a host and a data provider all get paid in the same transaction, or none of them does.
+x402 payments for AI agents on Gno.land, paid off-chain, to every API provider the agent uses.
+The owner gives the agent a Gno session account with a spending cap and an expiry, so the coins
+stay in the owner's wallet and the agent never holds the owner's key. When an API answers HTTP
+402, the agent opens one channel with that provider and pays every following call off-chain
+with a signed receipt. The provider collects all of it in one transaction, and that transaction
+can pay up to four receivers at once, or none of them if any transfer fails.
 
-Status: built for the Gnome Tavern hackathon. The package and the realm run on the `onyx-1`
-testnet; `gnoland-1` (mainnet) is not deployed yet.
+Status: built for the Gnome Tavern hackathon. The package and the realm run on `gnoland-1`
+(mainnet) and on the `onyx-1` testnet.
 
 An agent that pays for each API call with an on-chain transfer pays a fee and waits for a block
 every time. With Chit, the agent's owner locks a deposit once in a channel for one API. The
@@ -16,8 +18,30 @@ wallet until a channel opens, and after that only the realm holds it. Chit speak
 HTTP 402 protocol (`x402` v2) with its own payment scheme,
 [`chit`](docs/scheme-chit.md).
 
+## See it working
+
+On mainnet, one agent paid two x402 APIs from one session account, 10 calls each, with no
+transaction per call. Each API had its own channel:
+
+- **Channel 1, weather API, 1 receiver:**
+  [open](https://gnoscan.io/transactions/details?txhash=fzFTXLGt%2B%2FnHtoNrtn%2B8KLW1qgvLavWOVVuuZ7PNOh8%3D&chainId=gnoland-1)
+  → 10 calls paid off-chain →
+  [Settle](https://gnoscan.io/transactions/details?txhash=oye01ZrXZhXAaxFwf%2F1Hv2NAx5iHOWVimk5%2BvAFWwro%3D&chainId=gnoland-1)
+  paid 10000 ugnot to 1 address →
+  [close](https://gnoscan.io/transactions/details?txhash=XWQtQaOyA%2BB3v3ET6SeedZ%2BQPxfFytUAjqXrDfxirR4%3D&chainId=gnoland-1).
+- **Channel 2, document API, 4 receivers (70/15/10/5):**
+  [open](https://gnoscan.io/transactions/details?txhash=g3137LgKkmQbuSsXjvB2J2KcNIUs3eT9Ep6ufizORhU%3D&chainId=gnoland-1)
+  → 10 calls paid off-chain →
+  [Settle](https://gnoscan.io/transactions/details?txhash=o1B7KuaSFwQPfeuLgk4nHCfS8ebsHJLzcivNhzdoKVk%3D&chainId=gnoland-1)
+  paid 20000 ugnot to 4 addresses in the same transaction: 14000, 3000, 2000 and 1000 →
+  [close](https://gnoscan.io/transactions/details?txhash=XFBtNlhIUPEZaKlW68Rw%2F0exmQ2Ki2dS3nOFfteLLWY%3D&chainId=gnoland-1).
+
+The provider does not receive the money and pass it on. The realm pays the four addresses inside
+the `Settle` transaction: its Events tab shows one `ChannelSettled` and four `TransferEvent`.
+
 Try it without a wallet: the [live demo](https://chit.wipdev.xyz) opens real channels on
-`onyx-1` against two example APIs, pays them off-chain and closes them.
+`onyx-1` against the same two example APIs, pays them off-chain and closes them. Or watch the
+[demo video](https://www.youtube.com/watch?v=5h9RL0-MTM8).
 
 ## What makes Chit different
 
@@ -28,14 +52,11 @@ Try it without a wallet: the [live demo](https://chit.wipdev.xyz) opens real cha
   their shares when it opens (`MaxReceivers` in
   [gno/p/chit/v1/split.gno](gno/p/chit/v1/split.gno)), and one `Settle` pays all of them at
   once, or none if it fails (`payReceivers` in [gno/r/chit/v1/chit.gno](gno/r/chit/v1/chit.gno)).
-  On `onyx-1`, one close paid 17600 and 4400 ugnot to two receivers in transaction
-  [`0o1Azfu...`](https://gnoscan.io/transactions/details?txhash=0o1AzfuDsbqAsTPn2QX67UirX%2FFqBGfmePMSepTijKU%3D&chainId=onyx-1)
-  (Events tab).
 - **No vault and no operator.** The owner's coins stay in their own wallet until the agent opens
   a channel; from then on only the realm holds them. Chit takes no fee: the realm sends the
   whole amount to the receivers.
-- **The agent never holds the owner's key.** It pays with a session key that the chain limits
-  to a spending cap, an expiry and the Chit realm.
+- **The agent never holds the owner's key.** It pays through a Gno session account that the
+  chain limits to a spending cap, an expiry and the Chit realm.
 - **An API starts charging with one line per route.** No contract to deploy and no sign-up:
   `go get`, then `p.Protect(price, handler)` (`Protect` in
   [provider/provider.go](provider/provider.go)).
@@ -83,6 +104,16 @@ chain. Details in [docs/realm.md](docs/realm.md).
 
 ## Deployments
 
+On `gnoland-1` (mainnet, Gno v1.9.0), deployed from the code in this repository and enabled by
+the network's package checker on 2026-12-16:
+
+- Realm: [`gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1`](https://gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1),
+  uploaded at block 2333144 in transaction
+  [`1F901DA2A9190E14FD3990F786ED4330C0A455EDE460BB0671538662BBBBA38D`](https://gnoscan.io/transactions/details?txhash=H5AdoqkZDhT9OZD3hu1DMMCkVe3kYLsGcVOGYru7o40%3D&chainId=gnoland-1).
+- Package: [`gno.land/p/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1`](https://gno.land/p/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1),
+  uploaded at block 2330003 in transaction
+  [`9766454513B8BD73C27828F188A1455C39235EC2812CAAAE133DD14D063022AC`](https://gnoscan.io/transactions/details?txhash=l2ZFRRO4vXPCeCjxiKFFXDkjXsKBLKquEz3RTQYwIqw%3D&chainId=gnoland-1).
+
 On `onyx-1` (Gno v1.9.0-rc.2), deployed from the code in this repository and enabled by the
 network's package checker on 2026-12-15:
 
@@ -94,7 +125,8 @@ network's package checker on 2026-12-15:
   [`E6D020399A7664324CE669DE0110B724D02A633CE828190B91B2798F928278DC`](https://gnoscan.io/transactions/details?txhash=5tAgOZp2ZDJM5mneARC3JNAqYzzoKBkLkbJ5j5KCeNw%3D&chainId=onyx-1).
 
 Each page links to the source that runs on chain, and GnoScan lists the files each
-transaction uploaded. `chain/networks.json` already points `onyx-1` at this realm. To deploy
+transaction uploaded. `chain/networks.json` points both networks at these realms, with the gas
+measured on each. To deploy
 your own copy, follow [docs/deploy.md](docs/deploy.md).
 
 ## Quick start
@@ -112,7 +144,8 @@ mux.Handle("/weather", p.Protect(1000, weather))
 Setup, collecting with `SettleAll` and keeping `chit.db` safe: [docs/provider.md](docs/provider.md).
 
 Pay for an API: the owner creates the agent's session once (command in
-[docs/agent.md](docs/agent.md)), then pays from the terminal:
+[docs/agent.md](docs/agent.md)), then pays from the terminal. The examples use the `onyx-1`
+testnet; on mainnet, pass `-network gnoland-1`.
 
 ```sh
 go install github.com/JaDi03/chit/cmd/chit@latest

@@ -82,15 +82,15 @@ In PowerShell, set the password with `$env:CHIT_KEY_PASSWORD = "..."`. The defau
 `close` stops the agent signing on that channel, then closes it on chain with the latest
 receipt the API served. The rest of a channel returns to the owner 24 hours
 after it ends (its close or its expiry), with `reclaim` or with `ReclaimDue` running about once
-an hour in the agent's process. `onyx-1` carries gas for opening and closing measured on that
-network with four receivers; `reclaim` uses the close gas and is not measured yet. The chain
+an hour in the agent's process. `onyx-1` and `gnoland-1` carry gas for opening and closing
+measured on each network with four receivers; `reclaim` uses the close gas and is not measured
+yet. The chain
 charges the fee of a transaction that runs and fails (out of gas, for example), so after one an
 opening holds its place in `-max-channels` and a `reclaim` is not sent again for 24 hours. A
 transaction the node refuses before running it (fee below the gas price, balance too low)
-costs nothing and can be sent again at once. Gas
-for `gnoland-1` is not measured yet: set `OpenGasWanted`, `OpenGasFee`, `CloseGasWanted` and
-`CloseGasFee` on the `chain.Network` there, and give `chit` the gas for `close` and `reclaim`
-with `-close-gas-wanted` and `-close-gas-fee`.
+costs nothing and can be sent again at once. To use other gas, set `OpenGasWanted`,
+`OpenGasFee`, `CloseGasWanted` and `CloseGasFee` on the `chain.Network`, or give `chit`
+`-open-gas-wanted`, `-open-gas-fee`, `-close-gas-wanted` and `-close-gas-fee`.
 Without gas, `close` changes nothing and says so.
 
 ## Pay from the terminal or a chatbot
