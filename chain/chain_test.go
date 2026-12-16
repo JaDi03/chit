@@ -90,15 +90,17 @@ func TestTxError(t *testing.T) {
 	}
 }
 
-// onyx-1 opens, settles and closes with its own gas, without flags.
-func TestOnyxHasGas(t *testing.T) {
-	n, err := LookupNetwork("onyx-1")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if n.OpenGasWanted <= 0 || n.OpenGasFee == "" || n.SettleGasWanted <= 0 || n.SettleGasFee == "" ||
-		n.CloseGasWanted <= 0 || n.CloseGasFee == "" {
-		t.Fatalf("onyx-1 gas not set: %+v", n)
+// onyx-1 and gnoland-1 open, settle and close with their own gas, without flags.
+func TestPublicNetworksHaveGas(t *testing.T) {
+	for _, name := range []string{"onyx-1", "gnoland-1"} {
+		n, err := LookupNetwork(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n.OpenGasWanted <= 0 || n.OpenGasFee == "" || n.SettleGasWanted <= 0 || n.SettleGasFee == "" ||
+			n.CloseGasWanted <= 0 || n.CloseGasFee == "" {
+			t.Fatalf("%s gas not set: %+v", name, n)
+		}
 	}
 }
 
@@ -118,12 +120,13 @@ func TestParseOpenResult(t *testing.T) {
 
 func TestTxNeedsGasAndSigner(t *testing.T) {
 	net, _ := LookupNetwork("gnoland-1")
+	net.CloseGasWanted, net.CloseGasFee = 0, ""
 	c, err := Dial(net, nil, time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Close(1, 0, make([]byte, 64)); !errors.Is(err, ErrGasNotSet) {
-		t.Fatalf("mainnet gas unset: %v", err)
+		t.Fatalf("close gas unset: %v", err)
 	}
 	net, _ = LookupNetwork("dev")
 	c, _ = Dial(net, nil, time.Second)

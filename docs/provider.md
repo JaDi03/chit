@@ -43,8 +43,8 @@ that file fails, from this process or another. Keep `chit.db` on a local disk, w
 holds.
 
 Keep `chit.db` private and backed up: the receipts in it are the money you are owed. The network settings (chain ID, RPC URL, realm path, gas for `Settle`) are in
-`chain/networks.json`. `onyx-1` carries `Settle` gas worked out from transactions measured on
-that network with one and four receivers. Gas for `gnoland-1` is not measured yet, so set `SettleGasWanted` and `SettleGasFee` on the `chain.Network` before
-calling `SettleAll` there.
+`chain/networks.json`. `onyx-1` and `gnoland-1` carry `Settle` gas worked out from
+transactions measured on each network with one and four receivers. To use other gas, set
+`SettleGasWanted` and `SettleGasFee` on the `chain.Network` before calling `SettleAll`.
 
 The wire format of the payment headers is in [scheme-chit.md](scheme-chit.md).
