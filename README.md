@@ -140,7 +140,8 @@ network's package checker on 2026-12-15:
 
 Each page links to the source that runs on chain, and GnoScan lists the files each
 transaction uploaded. `chain/networks.json` points both networks at these realms, with the gas
-measured on each. To deploy
+measured on each for opening, settling and closing (`Reclaim` uses the close gas and is not
+measured yet). To deploy
 your own copy, follow [docs/deploy.md](docs/deploy.md).
 
 ## Quick start
