@@ -1,4 +1,18 @@
-# Chit
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/logo-dark.svg">
+    <img src="docs/images/logo-light.svg" alt="Chit" width="260">
+  </picture>
+</h1>
+
+<p align="center">
+  <a href="https://github.com/JaDi03/chit/actions/workflows/ci.yml"><img src="https://github.com/JaDi03/chit/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://gno.land/r/g1chqgyh0n3ah0u2z3nm6j2v26373evnwtsffhf4/chit/v1"><img src="https://img.shields.io/badge/mainnet-gnoland--1-2ea44f" alt="Mainnet: gnoland-1"></a>
+  <a href="docs/scheme-chit.md"><img src="https://img.shields.io/badge/x402-v2-b88428" alt="x402 v2"></a>
+  <a href="go.mod"><img src="https://img.shields.io/github/go-mod/go-version/JaDi03/chit" alt="Go version"></a>
+  <a href="https://github.com/gnolang/gno/releases/tag/v1.9.0"><img src="https://img.shields.io/badge/Gno-v1.9.0-181816" alt="Gno v1.9.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+</p>
 
 x402 payments for AI agents on Gno.land, paid off-chain, to every API provider the agent uses.
 The owner gives the agent a Gno session account with a spending cap and an expiry, so the coins
@@ -178,6 +192,9 @@ golangci-lint run
 go test ./...
 cd gno && gno lint ./... && gno test ./...
 ```
+
+That runs 162 tests: 110 for the Go packages and 52 for the Gno package and realm. CI runs the
+same commands on every pull request.
 
 How to install them, the test against a local chain with `gnodev`, and a note for Windows:
 [docs/development.md](docs/development.md).
