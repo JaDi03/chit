@@ -140,8 +140,9 @@ network's package checker on 2026-12-15:
 
 Each page links to the source that runs on chain, and GnoScan lists the files each
 transaction uploaded. `chain/networks.json` points both networks at these realms, with the gas
-measured on each for opening, settling and closing (`Reclaim` uses the close gas and is not
-measured yet). To deploy
+measured on each for opening, settling and closing. `Reclaim` uses the close gas: on
+`gnoland-1` the two reclaims of the live run used 7910654 and 7593747 gas (blocks 2356953 and
+2356954). To deploy
 your own copy, follow [docs/deploy.md](docs/deploy.md).
 
 ## Quick start
